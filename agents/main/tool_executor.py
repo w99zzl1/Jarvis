@@ -107,14 +107,14 @@ class ToolExecutor:
         cancel=None,
     ) -> list[dict]:
         """Execute all tool calls and return execution entries."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         entries: list[dict] = []
         calls = list(zip(tool_calls, tc_list))
-        for idx, (tc, tc_info) in enumerate(calls):
+        i = 0
+        while i < len(calls):
             if cancel is not None and getattr(cancel, "cancelled", False):
-                # The assistant message already carries every tool_call, and a
-                # valid transcript needs one tool result per call. Close the
-                # not-yet-run ones with a cancelled stub before unwinding.
-                for pending, _ in calls[idx:]:
+                for pending, _ in calls[i:]:
                     if self.log is not None:
                         self.log.add_tool_result(
                             pending.id, pending.function.name,
@@ -122,65 +122,207 @@ class ToolExecutor:
                             result_status="error", duration=0.0,
                         )
                 raise AgentCancelled()
-            call_id = tc_info["id"]
+
+            tc, tc_info = calls[i]
             name = tc.function.name
-            try:
-                args = json.loads(tc.function.arguments)
-            except json.JSONDecodeError:
-                logger.warning(
-                    f"[TOOL_EXECUTOR] Tool '{name}' had unparseable arguments, treating as empty: "
-                    f"{tc.function.arguments[:120]}"
+            if name in _MUTATING_TOOLS:
+                entry = self._execute_one(
+                    tc, tc_info, history, attempt_index, sig_cache, loaded_tool_names, cancel
                 )
-                args = {}
-
-            narrate = args.pop("narrate", None)
-            if isinstance(narrate, str) and narrate.strip():
-                self._emit({"type": "agent_message", "message": narrate.strip()})
-
-            sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
-            history.append(sig)
-
-            cacheable = _is_cacheable(name)
-            cached = sig_cache.get(sig) if (sig_cache is not None and cacheable) else None
-            if cached is not None:
-                logger.info(
-                    "[LOOP] Duplicate call replayed from cache: %s %s",
-                    name, json.dumps(args, default=str)[:120],
-                )
-                tool_result = cached
-                self._emit({
-                    "type": "tool_started",
-                    "tool": name,
-                    "args": args,
-                    "attempt": attempt_index,
-                    "call_id": call_id,
-                })
-                self._emit({
-                    "type": "tool_finished",
-                    "tool": name,
-                    "status": getattr(tool_result, "status", "success"),
-                    "duration": 0.0,
-                    "cached": True,
-                    "attempt": attempt_index,
-                    "call_id": call_id,
-                    # A replayed call must close the UI activity row exactly like
-                    # a real one; without a result the row renders as empty.
-                    "result": tool_result.to_dict(),
-                })
-                if self.log is not None:
-                    self.log.add_tool_result(
-                        call_id, name, self.format_result(tool_result),
-                        getattr(tool_result, "status", "success"), 0.0,
-                        summary=getattr(tool_result, "summary", None),
-                    )
-                entries.append({
-                    "call_id": call_id,
-                    "tool": name,
-                    "args": args,
-                    "result": tool_result,
-                })
+                entries.append(entry)
+                i += 1
                 continue
 
+            # batch of consecutive non-mutating
+            batch = []
+            j = i
+            while j < len(calls):
+                tc2, tc_info2 = calls[j]
+                if tc2.function.name in _MUTATING_TOOLS:
+                    break
+                batch.append((j, tc2, tc_info2))
+                j += 1
+
+            if len(batch) <= 1:
+                entry = self._execute_one(
+                    calls[i][0], calls[i][1], history, attempt_index, sig_cache, loaded_tool_names, cancel
+                )
+                entries.append(entry)
+                i += 1
+                continue
+
+            # parallel batch
+            parsed_batch = []
+            for idxb, tc_b, tc_info_b in batch:
+                call_id_b = tc_info_b["id"]
+                name_b = tc_b.function.name
+                try:
+                    args_b = json.loads(tc_b.function.arguments)
+                except json.JSONDecodeError:
+                    args_b = {}
+                narrate_b = args_b.pop("narrate", None) if isinstance(args_b, dict) else None
+                if isinstance(narrate_b, str) and narrate_b.strip():
+                    self._emit({"type": "agent_message", "message": narrate_b.strip()})
+                sig_b = f"{name_b}:{json.dumps(args_b, sort_keys=True, ensure_ascii=False, default=str)}"
+                history.append(sig_b)
+                self._emit({
+                    "type": "tool_started",
+                    "tool": name_b,
+                    "args": args_b,
+                    "attempt": attempt_index,
+                    "call_id": call_id_b,
+                })
+                parsed_batch.append({
+                    "idx": idxb,
+                    "call_id": call_id_b,
+                    "name": name_b,
+                    "args": args_b,
+                    "sig": sig_b,
+                })
+
+            def run_one(pb):
+                name_b = pb["name"]
+                args_b = pb["args"]
+                call_id_b = pb["call_id"]
+                sig_b = pb["sig"]
+                cacheable_b = _is_cacheable(name_b)
+                cached_b = sig_cache.get(sig_b) if (sig_cache is not None and cacheable_b) else None
+                if cached_b is not None:
+                    if name_b in ("read", "read_file") and cached_b.success:
+                        try:
+                            content = ""
+                            if isinstance(cached_b.data, dict):
+                                content = str(cached_b.data.get("content", "") or "")
+                            if len(content) > 500:
+                                cached_b = ToolResult(
+                                    status="success",
+                                    data={"note": "duplicate_suppressed"},
+                                    summary="[System: Duplicate read suppressed — same read already in context above. Do not repeat identical read calls.]",
+                                )
+                        except Exception:
+                            pass
+                    return (pb, cached_b, 0.0, True)
+                exec_start_b = time.time()
+                try:
+                    tool_result_b: ToolResult = self.execute_tool(
+                        name_b, args_b, call_id_b, attempt_index, cancel=cancel,
+                    )
+                except Exception as e:
+                    logger.warning(f"[TOOL_EXECUTOR] Tool '{name_b}' raised {type(e).__name__}: {e}")
+                    available_b = ", ".join(sorted(getattr(self.registry, "_tools", {})))
+                    tool_result_b = ToolResult(
+                        status="error",
+                        error=f"{type(e).__name__}: {e}. Available tools: {available_b}",
+                    )
+                dur_b = time.time() - exec_start_b
+                tool_result_b.execution_time = dur_b
+                return (pb, tool_result_b, dur_b, False)
+
+            results_map = {}
+            with ThreadPoolExecutor(max_workers=min(len(parsed_batch), 6)) as ex:
+                futures = {ex.submit(run_one, pb): pb for pb in parsed_batch}
+                for fut in as_completed(futures):
+                    pb, tr, dur, was_cached = fut.result()
+                    results_map[pb["idx"]] = (pb, tr, dur, was_cached)
+
+            for idxb, tc_b, tc_info_b in batch:
+                pb = results_map[idxb][0]
+                tool_result_b = results_map[idxb][1]
+                was_cached = results_map[idxb][3]
+                self._finalize_tool_result(
+                    pb["name"], pb["args"], pb["call_id"], pb["sig"],
+                    tool_result_b, was_cached, attempt_index, sig_cache, loaded_tool_names
+                )
+                entries.append({
+                    "call_id": pb["call_id"],
+                    "tool": pb["name"],
+                    "args": pb["args"],
+                    "result": tool_result_b,
+                })
+            i = j
+
+        return entries
+
+    def _finalize_tool_result(self, name, args, call_id, sig, tool_result, was_cached, attempt_index, sig_cache, loaded_tool_names):
+        cacheable = _is_cacheable(name)
+        if (not was_cached) and sig_cache is not None and cacheable:
+            sig_cache[sig] = tool_result
+        if (not was_cached) and name in _MUTATING_TOOLS and sig_cache is not None:
+            for key in list(sig_cache.keys()):
+                if key.startswith(_READ_TOOL_PREFIXES):
+                    sig_cache.pop(key, None)
+        if name == "update_plan" and tool_result.success:
+            self._emit({
+                "type": "plan_updated",
+                "plan": (tool_result.data or {}).get("steps"),
+            })
+        if name == "get_tools" and tool_result.success and loaded_tool_names is not None:
+            try:
+                data = tool_result.data or {}
+                schemas = data.get("schemas")
+                if isinstance(schemas, dict):
+                    names = list(schemas.keys())
+                else:
+                    raw = data.get("tool_name", args.get("tool_name", ""))
+                    names = [raw] if isinstance(raw, str) else list(raw or [])
+                for loaded_name in names:
+                    if loaded_name and loaded_name in self.registry._tools:
+                        loaded_tool_names.add(loaded_name)
+            except Exception:
+                pass
+        duration = 0.0 if was_cached else round(float(getattr(tool_result, "execution_time", 0.0) or 0.0), 3)
+        self._emit({
+            "type": "tool_finished",
+            "tool": name,
+            "status": tool_result.status,
+            "duration": duration,
+            "attempt": attempt_index,
+            "call_id": call_id,
+            "result": tool_result.to_dict(),
+            **({"cached": True} if was_cached else {}),
+        })
+        if self.log is not None:
+            result_text = self.format_result(tool_result)
+            self.log.add_tool_result(
+                call_id, name, result_text,
+                tool_result.status, duration,
+                summary=getattr(tool_result, "summary", None),
+            )
+
+    def _execute_one(self, tc, tc_info, history, attempt_index, sig_cache, loaded_tool_names, cancel):
+        """Execute a single tool call (sequential path)."""
+        call_id = tc_info["id"]
+        name = tc.function.name
+        try:
+            args = json.loads(tc.function.arguments)
+        except json.JSONDecodeError:
+            logger.warning(
+                f"[TOOL_EXECUTOR] Tool '{name}' had unparseable arguments, treating as empty: "
+                f"{tc.function.arguments[:120]}"
+            )
+            args = {}
+        narrate = args.pop("narrate", None)
+        if isinstance(narrate, str) and narrate.strip():
+            self._emit({"type": "agent_message", "message": narrate.strip()})
+        sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+        history.append(sig)
+        cacheable = _is_cacheable(name)
+        cached = sig_cache.get(sig) if (sig_cache is not None and cacheable) else None
+        if cached is not None:
+            tool_result = cached
+            if name in ("read", "read_file") and tool_result.success:
+                try:
+                    content = ""
+                    if isinstance(tool_result.data, dict):
+                        content = str(tool_result.data.get("content", "") or "")
+                    if len(content) > 500:
+                        tool_result = ToolResult(
+                            status="success",
+                            data={"note": "duplicate_suppressed"},
+                            summary="[System: Duplicate read suppressed — same read already in context above. Do not repeat identical read calls.]",
+                        )
+                except Exception:
+                    pass
             self._emit({
                 "type": "tool_started",
                 "tool": name,
@@ -188,82 +330,30 @@ class ToolExecutor:
                 "attempt": attempt_index,
                 "call_id": call_id,
             })
-
-            exec_start = time.time()
-            try:
-                tool_result: ToolResult = self.execute_tool(
-                    name, args, call_id, attempt_index, cancel=cancel,
-                )
-            except Exception as e:
-                logger.warning(f"[TOOL_EXECUTOR] Tool '{name}' raised {type(e).__name__}: {e}")
-                available = ", ".join(sorted(getattr(self.registry, "_tools", {})))
-                tool_result = ToolResult(
-                    status="error",
-                    error=f"{type(e).__name__}: {e}. Available tools: {available}",
-                )
-            tool_result.execution_time = time.time() - exec_start
-
-            if sig_cache is not None and cacheable:
-                sig_cache[sig] = tool_result
-            # Mutating tools invalidate read caches so the model doesn't
-            # replay stale file contents after an edit/write/shell.
-            if name in _MUTATING_TOOLS and sig_cache is not None:
-                for key in list(sig_cache.keys()):
-                    if key.startswith(_READ_TOOL_PREFIXES):
-                        sig_cache.pop(key, None)
-
-            # Surface plan updates to the UI immediately.
-            if name == "update_plan" and tool_result.success:
-                self._emit({
-                    "type": "plan_updated",
-                    "plan": (tool_result.data or {}).get("steps"),
-                })
-
-            # Lazy-load tool schema from get_tools execution
-            if name == "get_tools" and tool_result.success and loaded_tool_names is not None:
-                try:
-                    data = tool_result.data or {}
-                    schemas = data.get("schemas")
-                    if isinstance(schemas, dict):
-                        names = list(schemas.keys())
-                    else:
-                        raw = data.get("tool_name", args.get("tool_name", ""))
-                        names = [raw] if isinstance(raw, str) else list(raw or [])
-                    for loaded_name in names:
-                        if loaded_name and loaded_name in self.registry._tools:
-                            loaded_tool_names.add(loaded_name)
-                            logger.info(f"[TOOL_EXECUTOR] Loaded full schema for tool: {loaded_name}")
-                except Exception:
-                    logger.debug("[TOOL_EXECUTOR] get_tools schema load failed", exc_info=True)
-
-            self._emit({
-                "type": "tool_finished",
-                "tool": name,
-                "status": tool_result.status,
-                "duration": round(tool_result.execution_time, 3),
-                "attempt": attempt_index,
-                "call_id": call_id,
-                "result": tool_result.to_dict(),
-            })
-
-            # Persist the result into the shared transcript so the model can
-            # read it on the next iteration and the turn can be replayed later.
-            if self.log is not None:
-                result_text = self.format_result(tool_result)
-                self.log.add_tool_result(
-                    call_id, name, result_text,
-                    tool_result.status, tool_result.execution_time,
-                    summary=getattr(tool_result, "summary", None),
-                )
-
-            entries.append({
-                "call_id": call_id,
-                "tool": name,
-                "args": args,
-                "result": tool_result,
-            })
-
-        return entries
+            self._finalize_tool_result(name, args, call_id, sig, tool_result, True, attempt_index, sig_cache, loaded_tool_names)
+            return {"call_id": call_id, "tool": name, "args": args, "result": tool_result}
+        self._emit({
+            "type": "tool_started",
+            "tool": name,
+            "args": args,
+            "attempt": attempt_index,
+            "call_id": call_id,
+        })
+        exec_start = time.time()
+        try:
+            tool_result: ToolResult = self.execute_tool(
+                name, args, call_id, attempt_index, cancel=cancel,
+            )
+        except Exception as e:
+            logger.warning(f"[TOOL_EXECUTOR] Tool '{name}' raised {type(e).__name__}: {e}")
+            available = ", ".join(sorted(getattr(self.registry, "_tools", {})))
+            tool_result = ToolResult(
+                status="error",
+                error=f"{type(e).__name__}: {e}. Available tools: {available}",
+            )
+        tool_result.execution_time = time.time() - exec_start
+        self._finalize_tool_result(name, args, call_id, sig, tool_result, False, attempt_index, sig_cache, loaded_tool_names)
+        return {"call_id": call_id, "tool": name, "args": args, "result": tool_result}
 
     def format_result(self, result: ToolResult) -> str:
         """Format tool result for the transcript (single cap lives in to_text)."""

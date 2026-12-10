@@ -5,6 +5,7 @@ one `AgentConfig`, one `AgentResult` and one set of loop limits. This module
 only orchestrates a turn.
 """
 
+import dataclasses
 import logging
 import time
 import uuid
@@ -19,6 +20,55 @@ from .trace_recorder import ExecutionTrace, build_retry_reason
 from .agent import AgentState, AgentConfig, AgentResult, AttemptRecord
 
 logger = logging.getLogger("agent")
+
+_INT_CONFIG_FIELDS = {
+    "max_iterations",
+    "max_tool_calls",
+    "max_execution_time",
+    "primary_attempts",
+    "max_context_tokens",
+    "max_output_tokens",
+    "rate_limit_retries",
+    "loop_nudges_before_abort",
+}
+
+
+def _coerce_agent_config(value) -> AgentConfig:
+    """Return a real ``AgentConfig`` from loose input.
+
+    The HTTP routes used to forward the whole request-level ``config`` dict
+    (api keys, selected model, TTS settings) straight into ``Agent(...)``. That
+    is not an agent config, so the first access to ``.primary_attempts`` raised
+    ``AttributeError`` and the request died with a 500. Accepting a dict here,
+    but copying only the known limit fields, keeps every caller safe.
+    """
+    if isinstance(value, AgentConfig):
+        return value
+    if not isinstance(value, dict):
+        return AgentConfig()
+
+    kwargs: dict = {}
+    for field in dataclasses.fields(AgentConfig):
+        if field.name not in value:
+            continue
+        raw = value[field.name]
+        if isinstance(raw, bool):
+            continue
+        if field.name in _INT_CONFIG_FIELDS:
+            try:
+                kwargs[field.name] = int(raw)
+            except (TypeError, ValueError):
+                continue
+        elif field.name == "rate_limit_wait":
+            try:
+                kwargs[field.name] = float(raw)
+            except (TypeError, ValueError):
+                continue
+
+    try:
+        return AgentConfig(**kwargs)
+    except TypeError:
+        return AgentConfig()
 
 
 class Agent:
@@ -39,7 +89,7 @@ class Agent:
         self.plan_store = plan_store
         self.plan_key = plan_key
         self.system_prompt = self._build_prompt_with_catalog(system_prompt)
-        self.config = config or AgentConfig()
+        self.config = _coerce_agent_config(config)
         self._event_sink = event_sink
 
         # Components. AttemptExecutor owns the per-turn ToolExecutor; keeping a
@@ -175,13 +225,27 @@ class Agent:
                     logger.error("[AGENT] Fatal provider error, aborting.")
                     self._trace.finalize(None, AgentState.FAILED, time.time() - start_time)
                     self._trace.save()
+                    detail = (last_record.error_message or "").strip()
+                    error_text = detail or (
+                        "Provider rejected the request (fatal). "
+                        "Check the API key and model selection."
+                    )
+                    # NIM's /models catalog is public, so a key with no inference
+                    # permission still shows models and then 403s on every call.
+                    if (
+                        str(getattr(self.primary_llm, "provider", "")).lower() == "nim"
+                        and "403" in detail
+                    ):
+                        error_text += (
+                            " NVIDIA NIM: the key needs the NGC 'Public API Endpoints' "
+                            "service; the model list alone does not grant inference access."
+                        )
                     return AgentResult(
                         success=False, output=None,
                         state=AgentState.FAILED.value,
                         iterations=last_record.iterations,
                         trace_id=trace_id,
-                        error=f"Provider rejected the request ({last_record.error}). "
-                              "Check the API key and model selection.",
+                        error=error_text,
                         model_used=primary_model, attempts=attempt_index - 1,
                         verification_status="failed",
                         verification_reason=f"provider_error:{last_record.error}",

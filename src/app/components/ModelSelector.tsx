@@ -69,6 +69,7 @@ export default function ModelSelector({
   const [activeTab, setActiveTab] = useState<"models" | "keys">("models");
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [liveModels, setLiveModels] = useState<Record<string, string[]>>({});
+  const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [loadingLive, setLoadingLive] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterId>("all");
@@ -84,7 +85,8 @@ export default function ModelSelector({
   const loadLiveModels = useCallback(async () => {
     setLoadingLive(true);
     const res = await fetchLiveModels(apiKeys);
-    setLiveModels(res);
+    setLiveModels(res.models || {});
+    setModelErrors(res.errors || {});
     setLoadingLive(false);
   }, [apiKeys]);
 
@@ -262,6 +264,17 @@ export default function ModelSelector({
             {/* Models catalog */}
             {activeTab === "models" && (
               <div className="flex flex-col gap-5 overflow-y-auto p-6">
+                {Object.entries(modelErrors).map(([provider, message]) => (
+                  <div
+                    key={provider}
+                    className="rounded-xl border border-error/30 bg-error/10 px-3.5 py-2.5 text-[12px] leading-relaxed text-error"
+                  >
+                    <span className="font-bold">
+                      {PROVIDER_LABELS[provider as ProviderId] || provider}:
+                    </span>{" "}
+                    {message}
+                  </div>
+                ))}
                 <div className="flex flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-center">
                   <div className="flex flex-1 items-center gap-2.5 rounded-full border border-outline-variant/50 bg-surface-container-low px-3.5 py-2 transition-all focus-within:border-primary-container/40">
                     <span className="material-symbols-outlined text-[16px] text-outline">search</span>

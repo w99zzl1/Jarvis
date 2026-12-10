@@ -14,7 +14,7 @@ logger = logging.getLogger("code.factory")
 PROVIDER_DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
     "google": "gemini-1.5-flash",
-    "nim": "nvidia/nemotron-3-ultra",
+    "nim": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "openai": "gpt-4o-mini",
     # Empty -> factory fetches the first live chat model from OpenRouter.
     "openrouter": "",

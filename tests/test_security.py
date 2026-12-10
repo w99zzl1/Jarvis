@@ -144,6 +144,18 @@ def main():
               "access-control-allow-origin" not in r.headers,
               r.headers.get("access-control-allow-origin"))
 
+    with env(TOKEN):
+        client = TestClient(make_app())
+        # Rotation: /auth/rotate changes the live token. The middleware must
+        # validate against the *current* value, not the one captured when it was
+        # installed - otherwise a leaked old token keeps working forever.
+        rotated = "rotated-token-0123456789abcdef"
+        os.environ[security.TOKEN_ENV] = rotated
+        r = client.get("/conversations", headers={security.TOKEN_HEADER: TOKEN})
+        check("the old token stops working after rotation", r.status_code == 401, r.status_code)
+        r = client.get("/conversations", headers={security.TOKEN_HEADER: rotated})
+        check("the rotated token is accepted", r.status_code == 200, r.status_code)
+
     with env(None):
         client = TestClient(make_app())
         check("without the env var the API stays open for local development",

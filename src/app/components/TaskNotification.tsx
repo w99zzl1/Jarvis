@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { X, CheckCircle, AlertCircle, Download, Clock } from "lucide-react";
-import { subscribeTaskEvents, TaskInfo, TaskEvent } from "../api";
+import { subscribeTaskEvents, getTasks, cancelTask, TaskInfo, TaskEvent } from "../api";
 
 const STATUS_LABELS: Record<string, string> = {
   pending: "Ожидает",

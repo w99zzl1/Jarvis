@@ -61,6 +61,7 @@ export default function AetherModelModal({
 }: AetherModelModalProps) {
   const [tab, setTab] = useState<TabId>("recommended");
   const [models, setModels] = useState<Record<string, string[]>>({});
+  const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<{ provider: ProviderId; model: string } | null>(
     primaryModel,
@@ -78,7 +79,10 @@ export default function AetherModelModal({
     setLoading(true);
     fetchLiveModels(apiKeys)
       .then((res) => {
-        if (alive) setModels(res || {});
+        if (alive) {
+          setModels(res.models || {});
+          setModelErrors(res.errors || {});
+        }
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -291,6 +295,18 @@ export default function AetherModelModal({
               </div>
             </div>
           )}
+
+          {Object.entries(modelErrors).map(([provider, message]) => (
+            <div
+              key={provider}
+              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] leading-relaxed text-rose-300"
+            >
+              <span className="font-semibold">
+                {PROVIDER_LABELS[provider as ProviderId] || provider}:
+              </span>{" "}
+              {message}
+            </div>
+          ))}
 
           <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto text-xs">
             {loading ? (

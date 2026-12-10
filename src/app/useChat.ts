@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   playAudioFromBase64,
   sendCodeChatStreaming,
@@ -19,8 +19,27 @@ import {
   type FileAttachment,
   uploadFiles,
 } from "./api";
+import type { ProviderId } from "./models";
 import type { StreamEvent as TaskStreamEvent } from "./components/TaskList";
 export type { FileAttachment } from "./api";
+
+import {
+  useChatStore,
+  getChatState,
+  setMessages,
+  addMessage,
+  updateMessage,
+  setTaskEvents,
+  setConversationId,
+  setConfig as setConfigStore,
+  setHistory,
+  setHistoryLoading,
+  setTools,
+  setRateLimitState,
+  setIsExecuting,
+  setLoading,
+  resetChat,
+} from "./chatStore";
 
 export interface ActivityEntry {
   id: number;
@@ -37,77 +56,23 @@ export interface ActivityEntry {
   command?: string;
   /** Tool output / stdout (shell tools). */
   output?: string;
-  /** Backend tool id (e.g. `read_file`), kept so the UI can pick an icon. */
+  /** Tool name for re-running / debugging. */
   tool?: string;
-  /**
-   * Agent iteration this entry belongs to. Text is streamed per iteration, so
-   * this is what lets the chat interleave `text → tools → text → tools…`
-   * in the order the agent actually worked.
-   */
+  /** Iteration index for multi-turn tool calls. */
   iteration?: number;
 }
 
-export type ToolProgressPhase = "pending" | "live" | "done";
-
 export interface ToolProgress {
-  percent: number;
-  nodes: number;
-  bytes: number;
-  queued: number;
-  elapsed: number;
-  /**
-   * `pending` = we know the tool is running but have not heard from it yet.
-   * The scanner needs 2-3s before its first sample, and a 29s scan used to look
-   * like a frozen UI; the bar is drawn at 0% the moment the tool starts.
-   */
-  phase: ToolProgressPhase;
-}
-
-/** Tools whose first progress sample can take seconds, not milliseconds. */
-const SLOW_TOOLS = new Set(["disk_tree"]);
-
-const CONVERSATION_KEY = (agentType: string) => `jarvis.conversation_id.${agentType}`;
-
-/** The id is persisted so an ongoing chat keeps its context across restarts. */
-function loadStoredConversationId(agentType: string): string {
-  try {
-    return localStorage.getItem(CONVERSATION_KEY(agentType)) || "";
-  } catch {
-    return "";
-  }
-}
-
-function storeConversationId(agentType: string, id: string): void {
-  try {
-    localStorage.setItem(CONVERSATION_KEY(agentType), id);
-  } catch {
-    // storage unavailable; the in-memory ref still holds it for this session
-  }
-}
-
-/** Progress for a tool that has just started and has not reported yet. */
-function pendingProgress(tool?: string): ToolProgress | undefined {
-  if (!tool || !SLOW_TOOLS.has(tool)) return undefined;
-  return {
-    percent: 0,
-    nodes: 0,
-    bytes: 0,
-    queued: 0,
-    elapsed: 0,
-    phase: "pending",
-  };
-}
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let i = 0;
-  while (value >= 1024 && i < units.length - 1) {
-    value /= 1024;
-    i += 1;
-  }
-  return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  /** Simple mode: current/total for determinate progress. */
+  current?: number;
+  total?: number;
+  label?: string;
+  /** Streamed mode: the richer payload of `tool_progress` events. */
+  percent?: number;
+  nodes?: number;
+  bytes?: number;
+  queued?: number;
+  elapsed?: number;
 }
 
 export interface Message {
@@ -133,693 +98,447 @@ const TOOL_LABELS: Record<string, string> = {
   edit_file: "правка файла",
   update_plan: "обновление плана",
   shell: "команда",
-  web_search: "поиск в интернете",
-  search_content: "поиск по коду",
-  search_files: "поиск файлов",
-  find_file: "поиск файла",
-  grep: "поиск по коду",
-  git_status: "git status",
-  git_commit: "git commit",
-  get_tools: "загрузка инструментов",
-  read: "чтение",
-  disk_tree: "сканирование диска",
-  search_web: "поиск в интернете",
-  get_tools_main: "загрузка инструментов",
+  web_search: "веб-поиск",
+  list_dir: "список файлов",
+  glob: "поиск файлов",
+  grep: "поиск в файлах",
+  run_powershell: "PowerShell",
+  run_cmd: "CMD",
+  apply_patch: "применение патча",
+  task_tool: "подзадача",
+  fetch: "загрузка",
+  list_files: "список файлов",
+  read_tool: "чтение",
+  write_tool: "запись",
+  edit_tool: "правка",
+  glob_tool: "поиск файлов",
+  grep_tool: "поиск в файлах",
+  shell_tool: "команда",
+  task_tool_tool: "подзадача",
 };
 
-export function describeTool(tool?: string, args?: any): string {
-  if (!tool) return "инструмент";
-  const base = TOOL_LABELS[tool] || tool;
-  if (args && typeof args === "object" && !Array.isArray(args)) {
-    const target =
-      args.path ||
-      args.file ||
-      args.target ||
-      args.query ||
-      args.pattern ||
-      args.command;
-    if (target) return `${base}: ${String(target).slice(0, 80)}`;
+function describeTool(name: string, args: Record<string, unknown>): string {
+  const base = TOOL_LABELS[name] || name;
+  if (name === "read_file" || name === "read_tool") {
+    const p = args.path as string | undefined;
+    return p ? `${base}: ${p}` : base;
+  }
+  if (name === "write_file" || name === "write_tool") {
+    const p = args.path as string | undefined;
+    return p ? `${base}: ${p}` : base;
+  }
+  if (name === "edit_file" || name === "edit_tool") {
+    const p = args.path as string | undefined;
+    return p ? `${base}: ${p}` : base;
+  }
+  if (name === "shell" || name === "shell_tool" || name === "run_powershell" || name === "run_cmd") {
+    const cmd = args.command as string | undefined;
+    return cmd ? `${base}: ${cmd.slice(0, 80)}` : base;
+  }
+  if (name === "glob" || name === "glob_tool") {
+    const pattern = args.pattern as string | undefined;
+    return pattern ? `${base}: ${pattern}` : base;
+  }
+  if (name === "grep" || name === "grep_tool") {
+    const pattern = args.pattern as string | undefined;
+    return pattern ? `${base}: ${pattern}` : base;
+  }
+  if (name === "list_dir" || name === "list_files") {
+    const p = args.path as string | undefined;
+    return p ? `${base}: ${p}` : base;
+  }
+  if (name === "web_search") {
+    const q = args.query as string | undefined;
+    return q ? `${base}: ${q.slice(0, 60)}` : base;
+  }
+  if (name === "task_tool" || name === "task_tool_tool") {
+    const desc = args.description as string | undefined;
+    return desc ? `${base}: ${desc.slice(0, 60)}` : base;
+  }
+  if (name === "apply_patch") {
+    const p = args.path as string | undefined;
+    return p ? `${base}: ${p}` : base;
   }
   return base;
 }
 
-/** Leading <br> soup the agent sometimes emits — never render it. */
 export function cleanText(text: string): string {
-  return text.replace(/^(?:\s*<br\s*\/?>\s*)+/i, "").replace(/^\n+/, "");
+  return text
+    .replace(/^```\w*\n?/, "")
+    .replace(/\n?```$/, "")
+    .trim();
 }
 
-/** Id for a fresh conversation; the backend keeps history keyed by this. */
-function newConversationId(): string {
-  const c = globalThis.crypto;
-  if (c && typeof c.randomUUID === "function") return c.randomUUID();
-  return `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+function fmtAgo(ts: number): string {
+  const secs = Math.floor((Date.now() - ts) / 1000);
+  if (secs < 60) return "только что";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins} м назад`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} ч назад`;
+  const days = Math.floor(hours / 24);
+  return `${days} д назад`;
 }
 
-/** Flatten a persisted event's content (string or multimodal blocks) to text. */
-function contentToText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const block of content) {
-      if (typeof block === "string") parts.push(block);
-      else if (block && typeof block === "object" && typeof (block as any).text === "string") {
-        parts.push((block as any).text);
-      }
-    }
-    return parts.join("\n");
+export function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+}
+
+function pendingProgress(toolName: string): ToolProgress | undefined {
+  if (toolName === "list_dir" || toolName === "glob" || toolName === "grep" || toolName === "shell" || toolName === "run_powershell" || toolName === "run_cmd") {
+    return { current: 0, total: 100, label: "working…" };
   }
-  return "";
-}
-
-/** Turn a stored event log back into the message list the UI renders. */
-function eventsToMessages(events: ConversationEvent[]): Message[] {
-  const out: Message[] = [];
-  const now = Date.now();
-  let n = 0;
-  for (const e of events) {
-    if (e.internal) continue;
-    const role = e.role;
-    if (role !== "user" && role !== "assistant") continue;
-    const text = contentToText(e.content).trim();
-    if (!text) continue;
-    out.push({ id: n, role, text, createdAt: now - (events.length - n) * 1000 });
-    n += 1;
-  }
-  return out;
-}
-
-const EMPTY_CONFIG: AppConfig = {
-  api_keys: {},
-  selected_primary: null,
-  selected_model: {},
-  disabled_tools: [],
-  tts: DEFAULT_TTS_CONFIG,
-};
-
-export interface RateLimitState {
-  /** Current provider that hit the limit */
-  provider: string;
-  /** Fallback provider being tried */
-  fallback_provider?: string;
-  /** Phase: "waiting" | "fallback" | "exhausted" | null */
-  phase: "waiting" | "fallback" | "exhausted" | null;
-  /** Seconds remaining to wait */
-  wait_seconds: number;
-  /** Human-readable message */
-  message: string;
-  /** Whether user has cancelled the wait */
-  cancelled: boolean;
+  return undefined;
 }
 
 export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "code" = "main") {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [taskEvents, setTaskEvents] = useState<TaskStreamEvent[]>([]);
-  const [isExecuting, setIsExecuting] = useState(false);
-  const [config, setConfigState] = useState<AppConfig>(EMPTY_CONFIG);
-  const [configLoaded, setConfigLoaded] = useState(false);
-  /** Catalog of code-agent tools, fetched once, for the side-dock toggles. */
-  const [tools, setTools] = useState<CodeToolInfo[]>([]);
-  /** Saved conversations, newest first, for the chat-history drawer. */
-  const [history, setHistory] = useState<ConversationSummary[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [conversationId, setConversationIdState] = useState<string | null>(null);
-  /** Rate limit state for UI display */
-  const [rateLimitState, setRateLimitState] = useState<RateLimitState>({
-    provider: "",
-    fallback_provider: undefined,
-    phase: null,
-    wait_seconds: 0,
-    message: "",
-    cancelled: false,
-  });
+  const store = useChatStore(agentType);
 
-  const idRef = useRef(0);
-  const taskEventsRef = useRef<TaskStreamEvent[]>([]);
-  /** Backend conversation id: kept across turns so history is not lost. */
-  const conversationIdRef = useRef<string>(loadStoredConversationId(agentType));
-  /** Aborts the in-flight SSE request when the user presses Stop. */
+  // Local refs for async operations
   const abortRef = useRef<AbortController | null>(null);
-  /** Message that is currently streaming, so Stop can mark it immediately. */
   const liveIdRef = useRef<number | null>(null);
-  /** Rate limit wait interval for countdown */
   const rateLimitIntervalRef = useRef<number | null>(null);
+  const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<FileAttachment[]>([]);
 
-  const loadConfig = useCallback(() => {
-    getConfig()
-      .then((cfg) => {
-        if (cfg) {
-          setConfigState((prev) => ({
-            ...prev,
-            api_keys: cfg.api_keys || prev.api_keys,
-            selected_primary: cfg.selected_primary ?? prev.selected_primary,
-            selected_model: cfg.selected_model || prev.selected_model,
-            disabled_tools: cfg.disabled_tools || prev.disabled_tools,
-            tts: cfg.tts || prev.tts,
-          }));
-        }
-      })
-      .finally(() => setConfigLoaded(true));
-    fetchCodeTools()
-      .then(setTools)
-      .catch((e) => console.error("[useChat] Failed to fetch code tools:", e));
-  }, []);
-
-  const updateApiKey = useCallback(async (provider: string, key: string) => {
-    setConfigState((prev) => {
-      const next = {
-        ...prev,
-        api_keys: { ...prev.api_keys, [provider]: key },
-        selected_model: prev.selected_model || {},
-      };
-      setConfig(next);
-      return next;
+  // Load config on mount
+  useEffect(() => {
+    let mounted = true;
+    getConfig().then((cfg) => {
+      if (mounted) {
+        setConfigStore(agentType, cfg);
+      }
     });
-  }, []);
+    return () => { mounted = false; };
+  }, [agentType]);
 
-  const handlePrimaryChange = useCallback(
-    async (spec: { provider: any; model: string }) => {
-      setConfigState((prev) => {
-        const next = {
-          ...prev,
-          selected_primary: spec,
-          selected_model: prev.selected_model || {},
-        };
-        setConfig(next);
-        return next;
-      });
-    },
-    [],
-  );
-
-  /** Enable/disable a code-agent tool; persists the disabled set to config. */
-  const setToolEnabled = useCallback((name: string, enabled: boolean) => {
-    setConfigState((prev) => {
-      const disabled = new Set(prev.disabled_tools || []);
-      if (enabled) disabled.delete(name);
-      else disabled.add(name);
-      const next = {
-        ...prev,
-        disabled_tools: Array.from(disabled),
-        selected_model: prev.selected_model || {},
-      };
-      setConfig(next);
-      return next;
+  // Load tools for code agent
+  useEffect(() => {
+    if (agentType !== "code") return;
+    let mounted = true;
+    fetchCodeTools().then((tools) => {
+      if (mounted) setTools(agentType, tools);
     });
-  }, []);
+    return () => { mounted = false; };
+  }, [agentType]);
 
-  /** One-click "Restore all": clear every disabled tool. */
-  const restoreAllTools = useCallback(() => {
-    setConfigState((prev) => {
-      if (!prev.disabled_tools || prev.disabled_tools.length === 0) return prev;
-      const next = {
-        ...prev,
-        disabled_tools: [],
-        selected_model: prev.selected_model || {},
-      };
-      setConfig(next);
-      return next;
-    });
-  }, []);
+  const loadConfig = useCallback(async () => {
+    const cfg = await getConfig();
+    setConfigStore(agentType, cfg);
+  }, [agentType]);
 
-  /** Reload the saved-conversation list (called when the drawer opens / a chat ends). */
   const refreshHistory = useCallback(async () => {
-    setHistoryLoading(true);
+    setHistoryLoading(agentType, true);
     try {
-      setHistory(await fetchConversations());
+      const hist = await fetchConversations();
+      setHistory(agentType, hist);
     } finally {
-      setHistoryLoading(false);
+      setHistoryLoading(agentType, false);
     }
-  }, []);
+  }, [agentType]);
 
-  /** Load a past conversation: replay its log and make it the active one. */
   const loadConversation = useCallback(async (id: string) => {
     const events = await fetchConversation(id);
-    const msgs = eventsToMessages(events);
-    setMessages(msgs);
-    setTaskEvents([]);
-    taskEventsRef.current = [];
-    idRef.current = msgs.length + 1;
-    conversationIdRef.current = id;
-    storeConversationId(agentType, id);
-  }, []);
+    const replayed = events
+      .filter((e) => !e.internal && (e.type === "user_message" || e.type === "agent_message" || e.type === "tool_started" || e.type === "tool_output"))
+      .map((e, idx) => {
+        if (e.type === "user_message") {
+          return {
+            id: idx + 1,
+            role: "user" as const,
+            text: e.message || "",
+            createdAt: e.timestamp || Date.now(),
+            source: e.source as "voice" | "text" | undefined,
+          } as Message;
+        }
+        if (e.type === "agent_message") {
+          return {
+            id: idx + 1,
+            role: "assistant" as const,
+            text: e.message || "",
+            createdAt: e.timestamp || Date.now(),
+          } as Message;
+        }
+        return null;
+      })
+      .filter((m): m is Message => m !== null);
+
+    setMessages(agentType, replayed);
+    setConversationId(agentType, id);
+  }, [agentType]);
 
   const removeConversation = useCallback(async (id: string) => {
-    const ok = await deleteConversation(id);
-    if (ok) setHistory((h) => h.filter((c) => c.id !== id));
-    return ok;
-  }, []);
-
-  const reset = useCallback(() => {
-    setMessages([]);
-    setTaskEvents([]);
-    taskEventsRef.current = [];
-    // New chat: mint a fresh id so the backend starts from empty context.
-    const fresh = newConversationId();
-    conversationIdRef.current = fresh;
-    storeConversationId(agentType, fresh);
-  }, []);
-
-  const stop = useCallback(() => {
-    // Cancel any rate limit wait
-    if (rateLimitIntervalRef.current) {
-      clearInterval(rateLimitIntervalRef.current);
-      rateLimitIntervalRef.current = null;
+    await deleteConversation(id);
+    await refreshHistory();
+    if (store.conversationId === id) {
+      resetChat(agentType);
     }
-    setRateLimitState((prev) => ({ ...prev, cancelled: true, phase: null, wait_seconds: 0 }));
+  }, [agentType, refreshHistory, store.conversationId]);
 
-    const cid = conversationIdRef.current;
-    const controller = abortRef.current;
-    abortRef.current = null;
-    controller?.abort();
-    if (cid) stopAgent(cid).catch(() => {});
-    setMessages((prev) =>
-      prev.map((m) => {
-        if (m.id !== liveIdRef.current) return m;
-        const activity = (m.activity || []).map((e) =>
-          e.status === "running"
-            ? { ...e, status: "failed" as const, progress: undefined }
-            : e,
-        );
-        return {
-          ...m,
-          activity,
-          text: m.text || "(остановлено)",
-        };
-      }),
-    );
-    liveIdRef.current = null;
-    setLoading(false);
-    setIsExecuting(false);
-  }, []);
-
-  const send = useCallback(
+  const handleSend = useCallback(
     async (
       raw?: string,
-      attachments?: FileAttachment[],
+      attachmentsOverride?: FileAttachment[],
       source: "voice" | "text" = "text",
       synthesizeSpeech: boolean = source === "voice",
     ) => {
       const text = (raw ?? input).trim();
-      if (!text && (!attachments || attachments.length === 0)) return;
-      if (loading) return;
+      // Callers either pass already-uploaded attachments explicitly (they own
+      // the upload) or rely on the hook's own attachment state.
+      const sendAttachments = attachmentsOverride ?? attachments;
+      if (!text && sendAttachments.length === 0) return;
+      if (store.loading) return;
 
       const startedAt = performance.now();
       const toolStartTimes = new Map<number, number>();
 
-      // The scanner goes quiet for 2-3s before its first sample and for the whole
-      // walk it only samples a few times a second. A local ticker keeps the
-      // elapsed counter moving while we are still in `pending`, so the UI is
-      // visibly alive before the backend says anything. It stops on its own the
-      // moment a real sample arrives.
       let pendingTick: number | null = null;
-
-      /** Latest iteration seen on a `stream` event; tool entries are tagged with
-       *  it so the chat can interleave text and tools in the order they ran. */
       let currentIter = 0;
 
       const appendActivity = (
         msgId: number,
         update: (prev: ActivityEntry[]) => ActivityEntry[],
       ) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? { ...m, activity: update(m.activity || []) }
-              : m,
-          ),
-        );
+        updateMessage(agentType, msgId, (m) => ({
+          ...m,
+          activity: update(m.activity || []),
+        }));
       };
-
-      setInput("");
-      setTaskEvents([]);
-      taskEventsRef.current = [];
-      setIsExecuting(true);
-
-      const userMsg: Message = {
-        id: idRef.current++,
-        role: "user",
-        text,
-        source,
-        createdAt: Date.now(),
-        ...(attachments && attachments.length > 0 ? { attachments } : {}),
-      };
-      const liveId = idRef.current++;
-      liveIdRef.current = liveId;
-      setMessages((prev) => [
-        ...prev,
-        userMsg,
-        { id: liveId, role: "assistant", text: "", createdAt: Date.now() },
-      ]);
-      setLoading(true);
 
       const controller = new AbortController();
       abortRef.current = controller;
+      liveIdRef.current = store.messages.length + 1;
+      const liveId = liveIdRef.current;
 
-      // Started only once `liveId` exists: the tick writes into that message.
-      pendingTick = setInterval(() => {
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== liveId || !m.activity) return m;
-            let touched = false;
-            const activity = m.activity.map((e) => {
-              if (e.status !== "running" || e.progress?.phase !== "pending") return e;
-              touched = true;
-              return {
-                ...e,
-                progress: { ...e.progress!, elapsed: e.progress!.elapsed + 0.25 },
-              };
-            });
-            return touched ? { ...m, activity } : m;
-          }),
-        );
-      }, 250);
+      setLoading(agentType, true);
+      setIsExecuting(agentType, true);
+      setRateLimitState(agentType, { phase: null, wait_seconds: 0, message: "", cancelled: false });
 
-      let finalEvent: any = null;
+      const userMsg: Message = {
+        id: liveId,
+        role: "user",
+        text,
+        createdAt: Date.now(),
+        source,
+        attachments: sendAttachments.length > 0 ? [...sendAttachments] : undefined,
+      };
+      addMessage(agentType, userMsg);
+      setInput("");
+      // Only clear the hook-owned state; an override belongs to the caller.
+      if (!attachmentsOverride) setAttachments([]);
+
+      const assistantId = liveId + 1;
+      const assistantMsg: Message = {
+        id: assistantId,
+        role: "assistant",
+        text: "",
+        createdAt: Date.now(),
+        activity: [],
+      };
+      addMessage(agentType, assistantMsg);
+
+      const closeTool = (
+        callId: string | undefined,
+        patch: Partial<ActivityEntry>,
+      ) => {
+        appendActivity(assistantId, (activity) => {
+          let idx = -1;
+          for (let i = activity.length - 1; i >= 0; i--) {
+            const entry = activity[i];
+            if (entry.kind !== "tool" || entry.status !== "running") continue;
+            if (callId && entry.callId !== callId) continue;
+            idx = i;
+            break;
+          }
+          if (idx === -1) return activity;
+          const next = [...activity];
+          const entry = next[idx];
+          const started = toolStartTimes.get(entry.id);
+          next[idx] = {
+            ...entry,
+            ...patch,
+            duration:
+              patch.status === "running"
+                ? entry.duration
+                : patch.duration ??
+                  (started ? Math.round(performance.now() - started) : undefined),
+            progress: patch.status === "running" ? patch.progress : undefined,
+          };
+          return next;
+        });
+      };
+
       try {
-        const conversationId =
-          loadStoredConversationId(agentType) || conversationIdRef.current || newConversationId();
-        conversationIdRef.current = conversationId;
-        storeConversationId(agentType, conversationId);
-        const sendStreaming = agentType === "code"
-          ? sendCodeChatStreaming
-          : sendMainChatStreaming;
-        finalEvent = await sendStreaming(
-          text,
-          config.selected_primary || null,
-          config.api_keys,
-          (ev: StreamEvent) => {
-            if (ev.type === "handshake") {
-              // Handle schema version handshake
-              console.log(`[useChat] Handshake: schema v${ev.event_schema_version}`);
-              return;
-            }
+        const primary = store.config.selected_primary ?? undefined;
 
-            if (ev.type === "rate_limit") {
-              const rlEv = ev as any;
-              setRateLimitState({
-                provider: rlEv.provider || "unknown",
-                fallback_provider: rlEv.fallback_provider,
-                phase: rlEv.phase,
-                wait_seconds: rlEv.wait_seconds || 0,
-                message: rlEv.message || "Rate limited...",
-                cancelled: false,
-              });
+        const onEvent = (ev: StreamEvent) => {
+          const raw = ev as any;
+          const type = raw.type as string;
+          if (raw.internal) return;
 
-              // Start countdown if waiting
-              if (rlEv.phase === "waiting" && rlEv.wait_seconds) {
-                let remaining = rlEv.wait_seconds;
-                rateLimitIntervalRef.current = setInterval(() => {
-                  remaining -= 1;
-                  setRateLimitState((prev) => {
-                    if (prev.cancelled || remaining <= 0) {
-                      if (rateLimitIntervalRef.current) {
-                        clearInterval(rateLimitIntervalRef.current);
-                        rateLimitIntervalRef.current = null;
-                      }
-                      return { ...prev, phase: null, wait_seconds: 0 };
-                    }
-                    return { ...prev, wait_seconds: remaining };
-                  });
-                }, 1000);
-              }
+          if (type === "plan_updated" || type === "plan_created") {
+            setTaskEvents(agentType, (prev) => [
+              ...prev,
+              ev as unknown as TaskStreamEvent,
+            ]);
+            return;
+          }
 
-              // If fallback, show notification
-              if (rlEv.phase === "fallback" && rlEv.fallback_provider) {
-                appendActivity(liveId, (a) => [
-                  ...a,
-                  {
-                    id: a.length ? a[a.length - 1].id + 1 : 1,
-                    kind: "say",
-                    text: `⚠️ Rate limit hit on ${rlEv.provider}, trying fallback: ${rlEv.fallback_provider}`,
-                    status: "done",
-                    iteration: currentIter,
-                  },
-                ]);
-              }
-
-              // If exhausted
-              if (rlEv.phase === "exhausted") {
-                setRateLimitState((prev) => ({ ...prev, phase: null, wait_seconds: 0 }));
-                if (rateLimitIntervalRef.current) {
-                  clearInterval(rateLimitIntervalRef.current);
-                  rateLimitIntervalRef.current = null;
-                }
-              }
-              return;
-            }
-
-            if (ev.type === "stream") {
-              const it = (ev as any).iteration ?? 0;
-              currentIter = it;
-              setMessages((prev) =>
-                prev.map((m) => {
-                  if (m.id !== liveId) return m;
-                  const parts =
-                    m.parts && m.parts.length ? m.parts : m.text ? [m.text] : [];
-                  if (parts.length <= it) {
-                    for (let i = parts.length; i < it; i++) parts.push("");
-                  }
-                  parts[it] = ev.text;
-                  return { ...m, parts, text: parts.join("\n\n") };
-                }),
-              );
-              return;
-            }
-
-            if (ev.type === "plan_updated" || ev.type === "plan_created") {
-              taskEventsRef.current = [
-                ...taskEventsRef.current,
-                ev as TaskStreamEvent,
-              ];
-              setTaskEvents([...taskEventsRef.current]);
-              return;
-            }
-
-            if (ev.type === "agent_message") {
-              const say = (ev.message || "").trim();
-              if (!say) return;
-              appendActivity(liveId, (a) => [
+          if (type === "agent_message" && typeof raw.message === "string") {
+            const msg = (raw.message as string).trim();
+            if (msg) {
+              appendActivity(assistantId, (a) => [
                 ...a,
                 {
                   id: a.length ? a[a.length - 1].id + 1 : 1,
                   kind: "say",
-                  text: say,
+                  text: msg,
                   status: "done",
-                  iteration: currentIter,
                 },
               ]);
-              return;
             }
+            return;
+          }
 
-            if (ev.type === "tool_started") {
-              const toolName = (ev as any).tool || (ev as any).tool_name;
-              const callId = (ev as any).call_id;
-              const args = (ev as any).args || {};
-              const label = describeTool(toolName, args);
-              appendActivity(liveId, (a) => {
-                const id = a.length ? a[a.length - 1].id + 1 : 1;
-                toolStartTimes.set(id, performance.now());
-                return [
-                  ...a,
-                  {
-                    id,
-                    kind: "tool",
-                    text: label,
-                    status: "running",
-                    // Drawn immediately: for the scanner the first real sample is
-                    // seconds away, and an empty bar reads as a hang.
-                    progress: pendingProgress(toolName),
-                    callId,
-                    tool: toolName,
-                    iteration: currentIter,
-                    command: toolName === "run_powershell" || toolName === "run_cmd" || toolName === "shell" ? args.command : undefined,
-                  },
-                ];
-              });
-              return;
-            }
-
-            if (ev.type === "tool_output") {
-              const callId = (ev as any).call_id;
-              const output = (ev as any).output || "";
-              appendActivity(liveId, (a) => {
-                let realIdx = -1;
-                if (callId) {
-                  const byId = a.findIndex(
-                    (e) => e.kind === "tool" && e.status === "running" && e.callId === callId,
-                  );
-                  if (byId !== -1) realIdx = byId;
-                }
-                if (realIdx === -1) {
-                  const idx = [...a]
-                    .reverse()
-                    .findIndex((e) => e.kind === "tool" && e.status === "running");
-                  if (idx === -1) return a;
-                  realIdx = a.length - 1 - idx;
-                }
-                const next = [...a];
-                const prevOutput = next[realIdx].output || "";
-                next[realIdx] = {
-                  ...next[realIdx],
-                  output: prevOutput + output,
-                };
-                return next;
-              });
-              return;
-            }
-
-            if (ev.type === "tool_progress") {
-              // Comes from the scanner's own threads while it is still walking.
-              // The percentage is an estimate; the counters are exact.
-              const progress: ToolProgress = {
-                percent: Math.max(0, Math.min(100, Number(ev.percent) || 0)),
-                nodes: Number(ev.nodes) || 0,
-                bytes: Number(ev.bytes) || 0,
-                queued: Number(ev.queued) || 0,
-                elapsed: Number(ev.elapsed) || 0,
-                phase: ev.done ? "done" : "live",
-              };
-              appendActivity(liveId, (a) => {
-                // Match on call_id when the backend sends it; fall back to the
-                // newest running tool, which is right for a sequential agent.
-                const callId = (ev as any).call_id;
-                let realIdx = -1;
-                if (callId) {
-                  const byId = a.findIndex(
-                    (e) => e.kind === "tool" && e.status === "running" && e.callId === callId,
-                  );
-                  if (byId !== -1) realIdx = byId;
-                }
-                if (realIdx === -1) {
-                  const idx = [...a]
-                    .reverse()
-                    .findIndex((e) => e.kind === "tool" && e.status === "running");
-                  if (idx === -1) return a;
-                  realIdx = a.length - 1 - idx;
-                }
-                const next = [...a];
-                next[realIdx] = {
-                  ...next[realIdx],
-                  progress: ev.done ? { ...progress, percent: 100 } : progress,
-                };
-                return next;
-              });
-              return;
-            }
-
-            if (ev.type === "tool_completed") {
-              const label = describeTool(
-                (ev as any).tool || (ev as any).tool_name,
-                (ev as any).args,
-              );
-              const failed =
-                (ev as any).status && (ev as any).status !== "success";
-              const serverMs = (ev as any).duration;
-              const result = (ev as any).result || {};
-              const data = result.data || {};
-              // Shell results carry stdout/stderr; older tools returned
-              // data.output. Join both streams so a warning on stderr is not
-              // lost just because the command itself exited successfully.
-              const shellOutput = [data.stdout, data.stderr]
-                .filter((part: unknown) => typeof part === "string" && part.trim())
-                .join("\n")
-                .trim();
-              const output: string | undefined =
-                shellOutput || data.output || result.output || result.text || undefined;
-              appendActivity(liveId, (a) => {
-                const idx = [...a]
-                  .reverse()
-                  .findIndex((e) => e.kind === "tool" && e.status === "running");
-                if (idx === -1) {
-                  return [
-                    ...a,
-                    {
-                      id: a.length ? a[a.length - 1].id + 1 : 1,
-                      kind: "tool",
-                      text: label,
-                      status: failed ? "failed" : "done",
-                      duration: serverMs,
-                      output,
-                      tool: (ev as any).tool || (ev as any).tool_name,
-                      iteration: currentIter,
-                    },
-                  ];
-                }
-                const realIdx = a.length - 1 - idx;
-                const started = toolStartTimes.get(a[realIdx].id);
-                const next = [...a];
-                next[realIdx] = {
-                  ...next[realIdx],
-                  status: failed ? "failed" : "done",
-                  // Drop the live counters: the finished entry shows duration.
-                  progress: undefined,
-                  duration:
-                    serverMs ?? (started ? performance.now() - started : undefined),
-                  // Never erase already-streamed output with `undefined`:
-                  // cancelled/timed-out commands may send no final result.
-                  output:
-                    next[realIdx].command && output !== undefined
-                      ? output
-                      : next[realIdx].output,
-                };
-                return next;
-              });
-              return;
-            }
-
-            if (ev.type === "execution_error") {
-              appendActivity(liveId, (a) => [
+          if (type === "tool_started") {
+            const toolName = (raw.tool || raw.tool_name || "") as string;
+            const args = (raw.args || {}) as Record<string, unknown>;
+            const callId = raw.call_id as string | undefined;
+            const label = describeTool(toolName, args);
+            appendActivity(assistantId, (a) => {
+              const id = a.length ? a[a.length - 1].id + 1 : 1;
+              toolStartTimes.set(id, performance.now());
+              return [
                 ...a,
                 {
-                  id: a.length ? a[a.length - 1].id + 1 : 1,
+                  id,
                   kind: "tool",
-                  text: (ev as any).error || (ev as any).message || "ошибка",
-                  status: "failed",
+                  text: label,
+                  status: "running",
+                  progress: pendingProgress(toolName),
+                  callId,
+                  tool: toolName,
                   iteration: currentIter,
+                  command:
+                    toolName === "run_powershell" ||
+                    toolName === "run_cmd" ||
+                    toolName === "shell"
+                      ? (args.command as string | undefined)
+                      : undefined,
                 },
-              ]);
-              return;
+              ];
+            });
+            return;
+          }
+
+          if (type === "tool_progress") {
+            const percent = Number(raw.percent ?? 0);
+            closeTool(raw.call_id, {
+              status: "running",
+              progress: { current: percent, total: 100, label: "working…" },
+            });
+            return;
+          }
+
+          // The backend translates `tool_finished` to `tool_completed`; the
+          // row must be closed here or it stays "running" forever.
+          if (type === "tool_completed") {
+            const result = (raw.result || {}) as Record<string, any>;
+            const ok = (raw.status || result.status) === "success";
+            const detail =
+              result.error ||
+              result.text ||
+              result.summary ||
+              (result.data ? JSON.stringify(result.data) : "");
+            closeTool(raw.call_id, {
+              status: ok ? "done" : "failed",
+              output: String(detail ?? "").slice(0, 4000),
+              duration:
+                typeof raw.duration === "number"
+                  ? Math.round(raw.duration * 1000)
+                  : undefined,
+            });
+            return;
+          }
+
+          // Legacy producers: streamed partial output / explicit failure.
+          if (type === "tool_output") {
+            closeTool(raw.call_id, {
+              status: "running",
+              output: String(raw.output ?? "").slice(-4000),
+            });
+            return;
+          }
+          if (type === "tool_failed") {
+            closeTool(raw.call_id, {
+              status: "failed",
+              output: String(raw.error ?? "Tool failed"),
+            });
+            return;
+          }
+
+          if (type === "rate_limit") {
+            setRateLimitState(agentType, {
+              provider: raw.provider || "unknown",
+              fallback_provider: raw.fallback_provider,
+              phase: raw.phase,
+              wait_seconds: raw.wait_seconds || 0,
+              message: raw.message || "Rate limited...",
+              cancelled: false,
+            });
+
+            if (raw.phase === "waiting" && raw.wait_seconds) {
+              let remaining = raw.wait_seconds;
+              if (rateLimitIntervalRef.current) clearInterval(rateLimitIntervalRef.current);
+              rateLimitIntervalRef.current = window.setInterval(() => {
+                remaining -= 1;
+                setRateLimitState(agentType, (prev) => {
+                  if (prev.cancelled || remaining <= 0) {
+                    if (rateLimitIntervalRef.current) {
+                      clearInterval(rateLimitIntervalRef.current);
+                      rateLimitIntervalRef.current = null;
+                    }
+                    return { ...prev, phase: null, wait_seconds: 0 };
+                  }
+                  return { ...prev, wait_seconds: remaining };
+                });
+              }, 1000);
             }
-          },
+          }
+        };
+
+        const send = agentType === "code" ? sendCodeChatStreaming : sendMainChatStreaming;
+        const finalEvent = await send(
+          text,
+          primary,
+          store.config.api_keys,
+          onEvent,
           {
-            conversation_id: conversationId,
-            disabled_tools: config.disabled_tools,
-            synthesize_speech: agentType === "main" && synthesizeSpeech,
-            ...(attachments && attachments.length > 0
-              ? { attachments: attachments.map((a) => ({ path: a.path, name: a.name, mime: a.mime, size: a.size })) }
-              : {}),
+            conversation_id: store.conversationId || undefined,
+            synthesize_speech: synthesizeSpeech,
+            attachments: sendAttachments.length > 0 ? [...sendAttachments] : undefined,
           },
           controller.signal,
         );
 
-        // Adopt the id the backend assigned (it generates one when we send none).
+        const fullText = finalEvent.reply || "";
+        const latencyMs = Math.round(performance.now() - startedAt);
+
+        updateMessage(agentType, assistantId, {
+          text: fullText,
+          latencyMs,
+          error: finalEvent.error && !fullText ? finalEvent.error : undefined,
+          activity: getChatState(agentType).messages.find((m) => m.id === assistantId)
+            ?.activity,
+        });
+
         if (finalEvent.conversation_id) {
-          conversationIdRef.current = finalEvent.conversation_id;
-          storeConversationId(agentType, finalEvent.conversation_id);
+          setConversationId(agentType, finalEvent.conversation_id);
         }
-
-        const reply = finalEvent.reply || "";
-        const error = finalEvent.error || undefined;
-
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== liveId) return m;
-            const parts =
-              m.parts && m.parts.length ? [...m.parts] : m.text ? [m.text] : [];
-            const last = parts.length ? parts[parts.length - 1] : "";
-            const already = last && reply && last.trim() === reply.trim();
-            if (reply && !already) parts.push(reply);
-            return {
-              ...m,
-              parts,
-              text: parts.join("\n\n"),
-              latencyMs: performance.now() - startedAt,
-              ...(error ? { error } : {}),
-            };
-          }),
-        );
 
         if (finalEvent.audio && agentType === "main" && synthesizeSpeech) {
           onSpeaking?.(true);
@@ -830,59 +549,162 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
         }
       } catch (e: any) {
         if (e?.name !== "AbortError") {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === liveId
-                ? { ...m, error: String(e?.message || e) }
-                : m,
-            ),
-          );
+          updateMessage(agentType, assistantId, {
+            error: String(e?.message || e),
+          });
         }
       } finally {
         if (pendingTick !== null) clearInterval(pendingTick);
+        if (rateLimitIntervalRef.current) {
+          clearInterval(rateLimitIntervalRef.current);
+          rateLimitIntervalRef.current = null;
+        }
         if (abortRef.current === controller) abortRef.current = null;
         if (liveIdRef.current === liveId) {
           liveIdRef.current = null;
-          setLoading(false);
-          setIsExecuting(false);
+          setLoading(agentType, false);
+          setIsExecuting(agentType, false);
         }
         refreshHistory();
       }
     },
-    [config, input, loading, onSpeaking, refreshHistory, agentType],
+    [input, attachments, store.loading, store.config, store.conversationId, store.messages, agentType, onSpeaking, refreshHistory],
   );
 
+  /** Send the current input, optionally with an explicit attachment list. */
+  const send = useCallback(
+    (
+      raw?: string,
+      attachmentsOverride?: FileAttachment[],
+      source: "voice" | "text" = "text",
+      synthesizeSpeech: boolean = source === "voice",
+    ) => handleSend(raw, attachmentsOverride, source, synthesizeSpeech),
+    [handleSend],
+  );
+
+  /** Send the current input together with already-uploaded attachments. */
+  const sendWithAttachments = useCallback(
+    (
+      files: FileAttachment[],
+      source: "voice" | "text" = "text",
+      synthesizeSpeech: boolean = source === "voice",
+    ) => handleSend(undefined, files, source, synthesizeSpeech),
+    [handleSend],
+  );
+
+  const stop = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    if (rateLimitIntervalRef.current) {
+      clearInterval(rateLimitIntervalRef.current);
+      rateLimitIntervalRef.current = null;
+    }
+    stopAgent(store.conversationId).catch(() => {});
+    setIsExecuting(agentType, false);
+    setLoading(agentType, false);
+    setRateLimitState(agentType, { phase: null, wait_seconds: 0, message: "", cancelled: true });
+  }, [store.conversationId, agentType]);
+
+  const reset = useCallback(() => {
+    stop();
+    resetChat(agentType);
+    setInput("");
+    setAttachments([]);
+  }, [agentType, stop]);
+
+  const handlePrimaryChange = useCallback(async (spec: { provider: ProviderId; model: string }) => {
+    const next: AppConfig = {
+      ...store.config,
+      selected_primary: { provider: spec.provider, model: spec.model },
+      // Keep the legacy map in sync so older call sites and the backend's
+      // legacy config reader see the same choice.
+      selected_model: { ...store.config.selected_model, [spec.provider]: spec.model },
+    };
+    await setConfig(next);
+    setConfigStore(agentType, next);
+  }, [store.config, agentType]);
+
+  const updateApiKey = useCallback(async (provider: string, key: string) => {
+    const next = { ...store.config, api_keys: { ...store.config.api_keys, [provider]: key } };
+    await setConfig(next);
+    setConfigStore(agentType, next);
+  }, [store.config, agentType]);
+
+  const toggleTool = useCallback(async (toolName: string) => {
+    const disabled = store.config.disabled_tools || [];
+    const nextDisabled = disabled.includes(toolName)
+      ? disabled.filter((t) => t !== toolName)
+      : [...disabled, toolName];
+    const next = { ...store.config, disabled_tools: nextDisabled };
+    await setConfig(next);
+    setConfigStore(agentType, next);
+  }, [store.config, agentType]);
+
+  const restoreAllTools = useCallback(async () => {
+    const next = { ...store.config, disabled_tools: [] };
+    await setConfig(next);
+    setConfigStore(agentType, next);
+  }, [store.config, agentType]);
+
+  const addAttachment = useCallback((file: FileAttachment) => {
+    setAttachments((prev) => [...prev, file]);
+  }, []);
+
+  const removeAttachment = useCallback((index: number) => {
+    setAttachments((prev) => {
+      const removed = prev[index];
+      if (removed.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+      return prev.filter((_, i) => i !== index);
+    });
+  }, []);
+
+  const clearAttachments = useCallback(() => {
+    attachments.forEach((a) => {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    });
+    setAttachments([]);
+  }, [attachments]);
+
   return {
-    messages,
+    messages: store.messages,
     setMessages,
     input,
     setInput,
-    loading,
-    taskEvents,
-    isExecuting,
-    config,
-    configLoaded,
-    loadConfig,
-    updateApiKey,
-    handlePrimaryChange,
-    tools,
-    setToolEnabled,
-    restoreAllTools,
+    loading: store.loading,
+    taskEvents: store.taskEvents,
+    isExecuting: store.isExecuting,
+    config: store.config,
+    configLoaded: store.configLoaded,
+    history: store.history,
+    historyLoading: store.historyLoading,
+    tools: store.tools,
+    rateLimitState: store.rateLimitState,
+    attachments,
+    setAttachments,
+    handleSend,
     send,
-    sendWithAttachments: (
-      atts: FileAttachment[],
-      source: "voice" | "text" = "text",
-      synthesizeSpeech: boolean = source === "voice",
-    ) => send(undefined, atts, source, synthesizeSpeech),
+    sendWithAttachments,
+    rateLimitIntervalRef,
     stop,
     reset,
-    history,
-    historyLoading,
+    loadConfig,
     refreshHistory,
     loadConversation,
     removeConversation,
-    conversationId: conversationIdRef.current,
-    rateLimitState,
-    rateLimitIntervalRef,
+    handlePrimaryChange,
+    updateApiKey,
+    toggleTool,
+    restoreAllTools,
+    addAttachment,
+    removeAttachment,
+    clearAttachments,
+    conversationId: store.conversationId,
+    fmtAgo,
+    cleanText,
+    formatBytes,
   };
 }
+
+export type { AppConfig, CodeToolInfo, ConversationSummary, ConversationEvent, StreamEvent };

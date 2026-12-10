@@ -31,7 +31,7 @@ const ONYX_PALETTE = {
   label: "167, 243, 208",
   inner: "2, 18, 13",
 } as const;
-type CorePalette = typeof CURRENT_PALETTE;
+type CorePalette = typeof CURRENT_PALETTE | typeof ONYX_PALETTE;
 let ACTIVE_PALETTE: CorePalette = CURRENT_PALETTE;
 // Never render below the original 480px buffer, but go higher on HiDPI and in
 // voice mode (the wrapper is scaled by 1.48 there) so the vectors stay crisp.

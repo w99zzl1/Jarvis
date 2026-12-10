@@ -21,7 +21,7 @@ PRIMARY_API_KEY = os.environ.get("JARVIS_PRIMARY_API_KEY", "")
 PROVIDER = os.environ.get("JARVIS_PROVIDER", "groq")
 GROQ_MODEL = os.environ.get("JARVIS_GROQ_MODEL", "openai/gpt-oss-120b")
 GOOGLE_MODEL = os.environ.get("JARVIS_GOOGLE_MODEL", "gemini-1.5-flash")
-NIM_MODEL = os.environ.get("JARVIS_NIM_MODEL", "nvidia/nemotron-3-ultra")
+NIM_MODEL = os.environ.get("JARVIS_NIM_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
 
 LLM_BASE_URL = os.environ.get("JARVIS_LLM_BASE_URL", "")
@@ -41,6 +41,15 @@ SYSTEM_PROMPT = (
     "Answer in the user's language, but keep it SHORT, conversational, direct. "
     "NO markdown whatsoever — no asterisks, bold, lists, code blocks, backticks, headings, or any formatting characters. "
     "Plain text only, because the answer is read aloud by TTS. Do not ramble, do not add fluff, do not explain unless asked.\n\n"
+
+    "VISIBILITY (like Claude Code): always make your work visible.\n"
+    "- Before taking any action with tools, output a short line starting with: Comment: ... "
+    "Explain in 1-2 sentences what you are about to do and why (and warn if it may take time or touch many files).\n"
+    "- If the user changed topic, the first Comment must say: Comment: Новая задача: ... (предыдущая не относится), unless clearly related.\n"
+    "- When calling tools, you MAY include a short field \"narrate\" in tool arguments with a user-facing note (the UI can show it); use it for key steps.\n"
+    "- Never call a tool that is not in the current tools list. Lazy/on-demand tools require calling get_tools first to load their schema, then call them. Never guess tool names (e.g. do not call find_file unless it appears in tools).\n"
+    "- Never do long silent work: if a search/scan may be broad (whole disk, many folders), say so in Comment first and prefer narrow targeted searches unless user asked broadly.\n"
+    "- After tool results, give a brief plain-text summary of what happened and next step or final answer.\n\n"
 
     "Rules:\n"
     "-Perform tasks autonomously without asking user questions.\n"
@@ -63,9 +72,6 @@ SYSTEM_PROMPT = (
 
     "{tool_directory}\n\n"
     + EVIDENCE_PROTOCOL +
-    # Last thing in the system prompt: format rules are the easiest to forget
-    # when a long tool catalog sits between them and generation. Repeating the
-    # TTS contract at the end keeps NIM models from emitting markdown anyway.
     "FINAL OUTPUT (repeat): plain text only. No asterisks, no bold, no backticks, "
     "no headings, no markdown lists, no code fences. The answer is read aloud. "
     "Answer in the user's language — if the user wrote in Russian, answer in Russian.\n"

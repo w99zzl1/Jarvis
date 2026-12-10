@@ -638,7 +638,13 @@ export interface TaskEvent {
   error?: string;
 }
 
-export async function fetchLiveModels(apiKeys?: Record<string, string>): Promise<Record<string, string[]>> {
+/** Live catalog plus per-provider reasons why no models could be offered. */
+export interface LiveModelsResult {
+  models: Record<string, string[]>;
+  errors: Record<string, string>;
+}
+
+export async function fetchLiveModels(apiKeys?: Record<string, string>): Promise<LiveModelsResult> {
   try {
     await waitForBackend();
     const res = await fetch(`${API_BASE}/models/fetch`, {
@@ -648,12 +654,15 @@ export async function fetchLiveModels(apiKeys?: Record<string, string>): Promise
     });
     if (res.ok) {
       const data = await res.json();
-      return data.models || {};
+      return {
+        models: data.models || {},
+        errors: data.errors || {},
+      };
     }
   } catch (e) {
     console.error("Failed to fetch live models", e);
   }
-  return {};
+  return { models: {}, errors: {} };
 }
 
 export interface CodeToolInfo {

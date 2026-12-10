@@ -21,7 +21,11 @@ from routes.chat import chat_route, chat_stream
 from routes.agent import agent_route, agent_chat_stream
 from routes.code_agent import code_chat_route, code_chat_stream
 from routes.stt import transcribe_audio, stt_stream
-from shared.llm_client.model_fetcher import check_connected_providers_and_fetch_models, fetch_provider_models
+from shared.llm_client.model_fetcher import (
+    check_connected_providers_and_fetch_models,
+    check_connected_providers_and_fetch_models_detailed,
+    fetch_provider_models,
+)
 from shared.config_loader import get_selected_models
 from shared import paths as _paths
 from security import install as install_security
@@ -87,8 +91,8 @@ async def health():
 async def get_live_models(req: Optional[FetchModelsRequest] = None):
     api_keys_dict = req.api_keys if req and req.api_keys else None
     norm_keys = _norm_api_keys(api_keys_dict)
-    models_map = check_connected_providers_and_fetch_models(norm_keys)
-    return {"success": True, "models": models_map}
+    models_map, errors = check_connected_providers_and_fetch_models_detailed(norm_keys)
+    return {"success": True, "models": models_map, "errors": errors}
 
 
 @app.get("/conversations")

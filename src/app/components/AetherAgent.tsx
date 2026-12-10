@@ -9,6 +9,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import AetherModelModal from "./AetherModelModal";
 import Markdown from "./Markdown";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { HistoryDrawer } from "./ChatPanel";
 import {
   cleanText,
   formatBytes,
@@ -18,6 +20,12 @@ import {
   type Message,
   type ToolProgress,
 } from "../useChat";
+import {
+  useUIStore,
+  useUIStoreMultiple,
+  getUIState,
+  setUIState,
+} from "../uiStore";
 import { uploadFiles } from "../api";
 import { startAudioCapture, stopAudioCapture } from "../audioCapture";
 import { normalizePlan, type ExecutionPlan } from "./TaskList";
@@ -365,14 +373,16 @@ export default function AetherAgent({
   const chatRef = useRef(chat);
   chatRef.current = chat;
 
-  const [modelOpen, setModelOpen] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [tab, setTab] = useState<"activity" | "terminal" | "plan">("activity");
-  const [workdir, setWorkdir] = useState("");
-  const [voiceActive, setVoiceActive] = useState(false);
-  const [voiceError, setVoiceError] = useState("");
-  const [attachments, setAttachments] = useState<FileAttachment[]>([]);
-  const [dragOver, setDragOver] = useState(false);
+  const [modelOpen, setModelOpen] = useUIStore("modelOpen");
+  const [inspectorOpen, setInspectorOpen] = useUIStore("inspectorOpen");
+  const [tab, setTab] = useUIStore("tab");
+  const [workdir, setWorkdir] = useUIStore("workdir");
+  const [voiceActive, setVoiceActive] = useUIStore("voiceActive");
+  const [voiceError, setVoiceError] = useUIStore("voiceError");
+  const [dragOver, setDragOver] = useUIStore("dragOver");
+  const [deleteConfirm, setDeleteConfirm] = useUIStore("deleteConfirm");
+  const [historyOpen, setHistoryOpen] = useUIStore("historyOpen");
+  const [activeConversationId, setActiveConversationId] = useUIStore("activeConversationId");
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -382,7 +392,10 @@ export default function AetherAgent({
   useEffect(() => {
     chat.loadConfig();
     chat.refreshHistory();
-    if (chat.conversationId) void chat.loadConversation(chat.conversationId);
+    if (chat.conversationId) {
+      setActiveConversationId(chat.conversationId);
+      void chat.loadConversation(chat.conversationId);
+    }
     invoke<string>("get_workdir")
       .then((w) => setWorkdir(w))
       .catch(() => {});
@@ -395,6 +408,7 @@ export default function AetherAgent({
       if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
         e.preventDefault();
         chat.reset();
+        setActiveConversationId(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -437,11 +451,11 @@ export default function AetherAgent({
     if (valid.length === 0) return;
     try {
       const uploaded = await uploadFiles(valid);
-      setAttachments((prev) => [...prev, ...uploaded]);
+      for (const f of uploaded) chat.addAttachment(f);
     } catch (e) {
       console.error("Failed to upload files:", e);
     }
-  }, []);
+  }, [chat]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -464,12 +478,14 @@ export default function AetherAgent({
       chat.stop();
       return;
     }
-    if (!chat.input.trim() && attachments.length === 0) return;
-    const atts = attachments;
-    setAttachments([]);
+    if (!chat.input.trim() && chat.attachments.length === 0) return;
     if (fileInputRef.current) fileInputRef.current.value = "";
-    await chat.sendWithAttachments(atts);
-  }, [chat, attachments]);
+    try {
+      await chat.handleSend();
+    } catch (e) {
+      console.error("[AetherAgent] send failed:", e);
+    }
+  }, [chat]);
 
   // ---- voice (capture only; recognition and endpointing are backend-owned) --
   const voiceFinalizedRef = useRef(false);
@@ -634,7 +650,7 @@ export default function AetherAgent({
 
           <button
             type="button"
-            onClick={() => setInspectorOpen((v) => !v)}
+            onClick={() => setInspectorOpen(!inspectorOpen)}
             className="flex items-center gap-1.5 rounded border border-[#22252C] bg-[#14161B] px-2.5 py-1 font-mono text-[11px] text-[#ECEEF2] transition hover:bg-[#1B1E24]"
           >
             <span
@@ -676,18 +692,40 @@ export default function AetherAgent({
                     {chat.historyLoading ? "loading…" : "no saved threads"}
                   </span>
                 )}
-                {chat.history.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => void chat.loadConversation(c.id)}
-                    className="truncate rounded-md px-2.5 py-1.5 text-left text-[#8A8F98] transition hover:bg-[#14161B]/60 hover:text-[#ECEEF2]"
-                  >
-                    <span className="block truncate">{c.title || "Untitled"}</span>
-                    <span className="font-mono text-[10px] text-[#555B66]">
-                      {c.turns} turn{c.turns === 1 ? "" : "s"} · {fmtAgo(c.updated)}
-                    </span>
-                  </button>
+                {chat.history.map((c, idx) => (
+                  <div key={c.id} className="relative group">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          setActiveConversationId(c.id);
+                          await chat.loadConversation(c.id);
+                        } catch (e) {
+                          console.error("[AetherAgent] load conversation failed:", e);
+                        }
+                      }}
+                      className="w-full truncate rounded-md px-2.5 py-1.5 pr-8 text-left text-[#8A8F98] transition hover:bg-[#14161B]/60 hover:text-[#ECEEF2]"
+                    >
+                      <span className="block truncate">{c.title || "Untitled"}</span>
+                      <span className="font-mono text-[10px] text-[#555B66]">
+                        {c.turns} turn{c.turns === 1 ? "" : "s"} · {fmtAgo(c.updated)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteConfirm({ id: c.id, title: c.title || "Untitled" });
+                      }}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#555B66] opacity-0 group-hover:opacity-100 transition-opacity hover:text-rose-400 hover:bg-rose-500/10 rounded"
+                      title="Delete conversation"
+                    >
+                      <span className="material-symbols-outlined text-[14px]">delete</span>
+                    </button>
+                    {idx < chat.history.length - 1 && (
+                      <div className="h-px bg-[#22252C] mx-2.5 my-0.5" />
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
@@ -747,9 +785,9 @@ export default function AetherAgent({
           {/* ------------------------- INPUT DOCK ------------------------- */}
           <div className="bg-[#090A0C] p-4 pt-2">
             <div className="mx-auto max-w-2xl rounded-xl border border-[#22252C] bg-[#14161B] shadow-2xl transition focus-within:border-[#4A505E]">
-              {attachments.length > 0 && (
+              {chat.attachments.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 border-b border-[#22252C]/80 px-3 py-2">
-                  {attachments.map((a, i) => (
+                  {chat.attachments.map((a, i) => (
                     <span
                       key={`${a.path}-${i}`}
                       className="flex items-center gap-1 rounded border border-[#22252C] bg-[#0E1013] px-1.5 py-0.5 font-mono text-[10px] text-[#8A8F98]"
@@ -757,7 +795,7 @@ export default function AetherAgent({
                       {a.name}
                       <button
                         type="button"
-                        onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                        onClick={() => chat.removeAttachment(i)}
                         className="text-[#6E7480] transition hover:text-rose-300"
                       >
                         ✕
@@ -791,7 +829,7 @@ export default function AetherAgent({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setInspectorOpen((v) => !v)}
+                    onClick={() => setInspectorOpen(!inspectorOpen)}
                     className="flex items-center gap-1.5 rounded border border-[#22252C] bg-[#0E1013] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] transition hover:bg-[#14161B]"
                   >
                     <span className="material-symbols-outlined text-[14px] text-[#8A8F98]">
@@ -850,7 +888,7 @@ export default function AetherAgent({
                     type="button"
                     onClick={() => void handleSend()}
                     disabled={
-                      !chat.loading && !chat.input.trim() && attachments.length === 0
+                      !chat.loading && !chat.input.trim() && chat.attachments.length === 0
                     }
                     className={`flex h-8 items-center gap-1.5 rounded-lg px-3.5 font-body-md text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                       chat.loading
@@ -1068,6 +1106,28 @@ export default function AetherAgent({
           Drop files to attach
         </div>
       )}
+
+      {/* ======================= CONFIRM DIALOG ======================= */}
+      <ConfirmDialog
+        open={!!deleteConfirm}
+        onClose={() => setDeleteConfirm(null)}
+        onConfirm={async () => {
+          if (deleteConfirm) {
+            try {
+              await chat.removeConversation(deleteConfirm.id);
+              if (activeConversationId === deleteConfirm.id) setActiveConversationId(null);
+            } catch (e) {
+              console.error("[AetherAgent] delete failed:", e);
+            }
+          }
+          setDeleteConfirm(null);
+        }}
+        title="Удалить чат"
+        message={`Удалить «${deleteConfirm?.title || "этот чат"}»? Это действие нельзя отменить.`}
+        confirmText="Удалить"
+        cancelText="Отмена"
+        variant="danger"
+      />
     </div>
   );
 }

@@ -151,9 +151,10 @@ def install(app) -> None:
     """Register CORS and the token check on ``app``."""
     from fastapi.middleware.cors import CORSMiddleware
 
-    token = expected_token()
-    if token:
-        log.info("[security] local API token required (%d chars)", len(token))
+    # Log initial state (token may be rotated later, so we read it per-request)
+    initial_token = expected_token()
+    if initial_token:
+        log.info("[security] local API token required (%d chars)", len(initial_token))
     else:
         log.warning(
             "[security] %s is not set: the local API is open to every process "
@@ -168,6 +169,8 @@ def install(app) -> None:
         if request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS:
             return await call_next(request)
 
+        # Read current token from env on each request to support rotation
+        token = expected_token()
         if token:
             supplied = _supplied_token(request)
             if not supplied or not hmac.compare_digest(supplied, token):

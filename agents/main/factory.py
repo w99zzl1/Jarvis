@@ -42,7 +42,7 @@ logger = logging.getLogger("agent.factory")
 PROVIDER_DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
     "google": "gemini-1.5-flash",
-    "nim": "nvidia/nemotron-3-ultra",
+    "nim": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "openai": "gpt-4o-mini",
     # Empty -> factory fetches the first live chat model from OpenRouter.
     "openrouter": "",
@@ -222,11 +222,14 @@ def create_agent(
         "{tool_directory}", registry.get_prompt_directory()
     )
 
+    # `config` here is the request-level UI config dict (api keys, selected
+    # model, TTS). It is used above to resolve the model and must never be
+    # passed as an AgentConfig - the engine reads `.primary_attempts` from it.
     agent = Agent(
         registry=registry,
         primary_llm=primary_llm,
         system_prompt=system_prompt,
-        config=config,
+        config=None,
         event_sink=event_sink,
     )
     return agent

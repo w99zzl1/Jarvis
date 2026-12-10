@@ -4,12 +4,14 @@ import { motion, AnimatePresence } from "motion/react";
 import ModelSelector from "./ModelSelector";
 import Markdown from "./Markdown";
 import TaskList from "./TaskList";
+import { ConfirmDialog } from "./ConfirmDialog";
 import {
   cleanText,
   useChat,
   type ActivityEntry,
 } from "../useChat";
 import { type FileAttachment, uploadFiles } from "../api";
+import { useUIStore } from "../uiStore";
 
 
 interface ChatPanelProps {
@@ -222,7 +224,7 @@ export function HistoryDrawer({
   loading: boolean;
   activeId: string | null;
   onSelect: (id: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string, title: string) => void;
   onNew: () => void;
 }) {
   if (!open) return null;
@@ -287,7 +289,7 @@ export function HistoryDrawer({
               <button
                 type="button"
                 title="Удалить"
-                onClick={() => onDelete(c.id)}
+                onClick={() => onDelete(c.id, c.title)}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-on-surface-variant opacity-0 transition-all hover:bg-error-container/20 hover:text-error group-hover:opacity-100"
               >
                 <span className="material-symbols-outlined text-[16px]">delete</span>
@@ -305,10 +307,12 @@ export default function ChatPanel({ isListening, setIsSpeaking, fill }: ChatPane
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useUIStore("chatHistoryOpen");
+  const [activeConversationId, setActiveConversationId] = useUIStore("chatActiveConversationId");
   const [attachments, setAttachments] = useState<{ file: FileAttachment; previewUrl: string | null }[]>([]);
-  const [dragOver, setDragOver] = useState(false); 
+  const [dragOver, setDragOver] = useUIStore("dragOver");
+  const [collapsedActivity, setCollapsedActivity] = useState<Set<number>>(new Set());
+  const [deleteConfirm, setDeleteConfirm] = useUIStore("chatDeleteConfirm"); 
   // Auto-scroll to bottom when messages change, only if already at bottom
   useEffect(() => {
     const container = scrollRef.current;
@@ -622,52 +626,92 @@ export default function ChatPanel({ isListening, setIsSpeaking, fill }: ChatPane
                   cursor: "text",
                 }}
               >
-                {msg.role === "assistant" && (msg.activity?.length ?? 0) > 0 && (
-                  <div
-                    style={{
-                      marginBottom: msg.text ? "8px" : 0,
-                      paddingBottom: msg.text ? "8px" : 0,
-                      borderBottom: msg.text ? "1px solid rgba(var(--jarvis-hud-rgb), 0.15)" : "none",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "3px",
-                    }}
-                  >
-                    {msg.activity!.map((a) => (
-                      <div
-                        key={a.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: "6px",
-                          fontSize: "10px",
-                          lineHeight: "1.45",
-                          fontFamily: "'Space Mono', monospace",
-                          letterSpacing: "0.06em",
-                          color: activityColor(a),
-                          fontStyle: a.kind === "say" ? "italic" : "normal",
-                        }}
-                      >
-                        {a.command ? (
-                          <ShellToolWidget activity={a} />
-                        ) : (
-                          <>
-                            <span style={{ flexShrink: 0, opacity: 0.8 }}>
-                              {a.kind === "say"
-                                ? "›"
-                                : a.status === "running"
-                                ? "▸"
-                                : a.status === "failed"
-                                ? "✕"
-                                : "•"}
-                            </span>
-                            <span style={{ wordBreak: "break-word" }}>{a.text}</span>
-                          </>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {msg.role === "assistant" && (msg.activity?.length ?? 0) > 0 && (() => {
+                  const isLastMsg = chat.messages.length > 0 && chat.messages[chat.messages.length - 1]?.id === msg.id;
+                  const isActive = isLastMsg && (chat.isExecuting || chat.loading);
+                  const isCollapsed = !isActive && collapsedActivity.has(msg.id);
+                  return (
+                    <div
+                      style={{
+                        marginBottom: msg.text ? "8px" : 0,
+                        paddingBottom: msg.text ? "8px" : 0,
+                        borderBottom: msg.text ? "1px solid rgba(var(--jarvis-hud-rgb), 0.15)" : "none",
+                      }}
+                    >
+                      {!isActive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCollapsedActivity(prev => {
+                              const next = new Set(prev);
+                              if (next.has(msg.id)) next.delete(msg.id);
+                              else next.add(msg.id);
+                              return next;
+                            });
+                          }}
+                          style={{
+                            fontSize: "10px",
+                            fontFamily: "'Space Mono', monospace",
+                            color: "rgba(var(--jarvis-hud-rgb), 0.8)",
+                            background: "none",
+                            border: "none",
+                            cursor: "pointer",
+                            padding: "2px 0",
+                            marginBottom: "4px",
+                          }}
+                        >
+                          {isCollapsed ? `▶ Журнал модели (${msg.activity!.length})` : `▼ Скрыть журнал (${msg.activity!.length})`}
+                        </button>
+                      )}
+                      {(!isCollapsed || isActive) && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                          {msg.activity!.map((a) => (
+                            <div
+                              key={a.id}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "6px",
+                                fontSize: "10px",
+                                lineHeight: "1.45",
+                                fontFamily: "'Space Mono', monospace",
+                                letterSpacing: "0.06em",
+                                color: activityColor(a),
+                                fontStyle: a.kind === "say" ? "italic" : "normal",
+                              }}
+                            >
+                              {a.command ? (
+                                <ShellToolWidget activity={a} />
+                              ) : (
+                                <>
+                                  <span style={{ flexShrink: 0, opacity: 0.8 }}>
+                                    {a.kind === "say"
+                                      ? "›"
+                                      : a.status === "running"
+                                      ? "▸"
+                                      : a.status === "failed"
+                                      ? "✕"
+                                      : "•"}
+                                  </span>
+                                  <span
+                                    style={{
+                                      wordBreak: "break-word",
+                                      ...(a.kind === "say" && /^comment\s*:/i.test((a.text || "").trim())
+                                        ? { color: "var(--jarvis-hud)", fontStyle: "italic", fontWeight: 600 }
+                                        : {}),
+                                    }}
+                                  >
+                                    {a.text}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {msg.attachments && msg.attachments.length > 0 && (
                   <div
@@ -954,15 +998,31 @@ export default function ChatPanel({ isListening, setIsSpeaking, fill }: ChatPane
           await chat.loadConversation(id);
           setHistoryOpen(false);
         }}
-        onDelete={(id) => {
-          chat.removeConversation(id);
-          if (activeConversationId === id) setActiveConversationId(null);
+        onDelete={(id, title) => {
+          setDeleteConfirm({ id, title });
         }}
         onNew={() => {
           chat.reset();
           setActiveConversationId(null);
           setHistoryOpen(false);
         }}
+      />
+
+      <ConfirmDialog
+        open={!!deleteConfirm}
+        onClose={() => setDeleteConfirm(null)}
+        onConfirm={() => {
+          if (deleteConfirm) {
+            chat.removeConversation(deleteConfirm.id);
+            if (activeConversationId === deleteConfirm.id) setActiveConversationId(null);
+          }
+          setDeleteConfirm(null);
+        }}
+        title="Удалить чат"
+        message={`Удалить «${deleteConfirm?.title || "этот чат"}»? Это действие нельзя отменить.`}
+        confirmText="Удалить"
+        cancelText="Отмена"
+        variant="danger"
       />
     </div>
   );

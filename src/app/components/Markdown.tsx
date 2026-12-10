@@ -211,6 +211,23 @@ export default function Markdown({ text }: { text: string }) {
 
               if (!line.trim()) return <div key={li} className="h-1" />;
 
+              if (/^comment\s*:/i.test(line.trim())) {
+                return (
+                  <div
+                    key={li}
+                    style={{
+                      color: "var(--jarvis-hud)",
+                      fontStyle: "italic",
+                      fontWeight: 600,
+                      letterSpacing: "0.02em",
+                    }}
+                    className="whitespace-pre-wrap break-words font-body-md text-body-md leading-relaxed"
+                  >
+                    {renderInline(line, `p${idx}-${li}`)}
+                  </div>
+                );
+              }
+
               return (
                 <p
                   key={li}

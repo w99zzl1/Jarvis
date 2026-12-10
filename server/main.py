@@ -262,6 +262,9 @@ async def rotate_token_endpoint(request: Request):
 
 class STTConfigRequest(BaseModel):
     """Request to update STT configuration."""
+    provider: str | None = None  # groq (cloud + local fallback) or local (offline)
+    language: str | None = None  # ru, en
+    groq_model: str | None = None  # whisper-large-v3-turbo, whisper-large-v3
     model: str | None = None  # tiny, base, small, medium, large
     device: str | None = None  # cpu, cuda
     compute_type: str | None = None  # int8, float16, float32
@@ -298,19 +301,14 @@ async def get_stt_settings():
 @app.post("/settings/stt")
 async def update_stt_settings(req: STTConfigRequest):
     """Update STT configuration. Changes take effect on next transcription."""
-    from shared.config_loader import get_app_config, save_app_config
-    cfg = get_app_config()
-    stt = cfg.get("stt", {})
-    if not isinstance(stt, dict):
-        stt = {}
-    if req.model is not None:
-        stt["model"] = req.model
-    if req.device is not None:
-        stt["device"] = req.device
-    if req.compute_type is not None:
-        stt["compute_type"] = req.compute_type
-    cfg["stt"] = stt
-    save_app_config(cfg)
+    from fastapi import HTTPException
+    from shared.config_loader import save_stt_config
+
+    try:
+        stt = save_stt_config(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     # Invalidate cached model to force reload with new config
     try:
         from server.routes.stt import _invalidate_stt_model

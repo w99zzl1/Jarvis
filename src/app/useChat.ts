@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   playAudioFromBase64,
   sendCodeChatStreaming,
@@ -214,6 +215,20 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       }
     });
     return () => { mounted = false; };
+  }, [agentType]);
+
+  // The settings window is a separate webview and saves the shared provider key
+  // through Rust. Reload our config copy so a newly added Groq key is visible
+  // in the chat model picker without restarting.
+  useEffect(() => {
+    const unlisten = listen("config-changed", () => {
+      getConfig()
+        .then((cfg) => setConfigStore(agentType, cfg))
+        .catch(() => {});
+    });
+    return () => {
+      unlisten.then((stop) => stop());
+    };
   }, [agentType]);
 
   // Load tools for code agent

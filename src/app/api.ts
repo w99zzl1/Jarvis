@@ -125,6 +125,75 @@ export function normalizeTTSConfig(raw: any): TTSConfig {
   };
 }
 
+/**
+ * Speech-to-text engine.
+ * - `groq` transcribes in the cloud and falls back to the local model when the
+ *   key or network is unavailable.
+ * - `local` stays fully offline on faster-whisper.
+ * The Groq key lives in the shared `api_keys.groq` slot, so chat models and
+ * recognition use the same key.
+ */
+export type STTProvider = "groq" | "local";
+
+export interface STTConfig {
+  provider: STTProvider;
+  language: string;
+  groq_model: string;
+  /** Local faster-whisper model — also the offline fallback in Groq mode. */
+  model: string;
+  device: string;
+  compute_type: string;
+}
+
+export const DEFAULT_STT_CONFIG: STTConfig = {
+  provider: "groq",
+  language: "ru",
+  groq_model: "whisper-large-v3-turbo",
+  model: "small",
+  device: "cpu",
+  compute_type: "int8",
+};
+
+/** Sizes offered for the local faster-whisper model, smallest first. */
+export const STT_LOCAL_MODELS = ["tiny", "base", "small", "medium", "large"] as const;
+
+export function normalizeSTTConfig(raw: any): STTConfig {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    provider: src.provider === "local" ? "local" : "groq",
+    language:
+      typeof src.language === "string" && src.language
+        ? src.language
+        : DEFAULT_STT_CONFIG.language,
+    groq_model:
+      typeof src.groq_model === "string" && src.groq_model
+        ? src.groq_model
+        : DEFAULT_STT_CONFIG.groq_model,
+    model:
+      typeof src.model === "string" && src.model
+        ? src.model
+        : DEFAULT_STT_CONFIG.model,
+    device: src.device === "cuda" ? "cuda" : "cpu",
+    compute_type:
+      typeof src.compute_type === "string" && src.compute_type
+        ? src.compute_type
+        : DEFAULT_STT_CONFIG.compute_type,
+  };
+}
+
+export async function getSTTConfig(): Promise<STTConfig> {
+  const res = await apiFetch<{ success: boolean; config: any }>("/settings/stt");
+  return normalizeSTTConfig(res.config);
+}
+
+export async function setSTTConfig(patch: Partial<STTConfig>): Promise<STTConfig> {
+  const res = await apiFetch<{ success: boolean; config: any }>("/settings/stt", {
+    method: "POST",
+    body: JSON.stringify(patch),
+  });
+  return normalizeSTTConfig(res.config);
+}
+
 /** Конфиг, совместимый с Rust AppConfig: api_keys — HashMap<String, String>, selected_model тоже обязательно */
 export interface AppConfig {
   api_keys: Record<string, string>;

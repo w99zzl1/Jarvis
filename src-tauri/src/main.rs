@@ -160,6 +160,120 @@ fn save_config(app: &tauri::AppHandle, config: &AppConfig) {
     }
 }
 
+/// Windows autostart is a single value in the per-user Run key. Using the
+/// registry keeps the shell dependency-free (no plugin, no scheduled task) and
+/// only affects the current user.
+const AUTOSTART_APP_NAME: &str = "Jarvis";
+
+#[cfg(windows)]
+fn wide(value: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn autostart_command_for(exe: &Path) -> String {
+    // Quoted so paths with spaces (e.g. "C:\Program Files\...") still start.
+    format!("\"{}\"", exe.display())
+}
+
+#[cfg(windows)]
+fn autostart_command() -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jarvis.exe"));
+    autostart_command_for(&exe)
+}
+
+#[cfg(windows)]
+fn read_autostart() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide(AUTOSTART_APP_NAME);
+    let mut key = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        let status = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        RegCloseKey(key);
+        status == 0 && size > 0
+    }
+}
+
+#[cfg(windows)]
+fn write_autostart(enabled: bool) -> Result<bool, String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide(AUTOSTART_APP_NAME);
+    let mut key = std::ptr::null_mut();
+    unsafe {
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if status != 0 {
+            return Err(format!("Не удалось открыть реестр Windows (код {status})"));
+        }
+
+        let result = if enabled {
+            let command = wide(&autostart_command());
+            let bytes = std::slice::from_raw_parts(
+                command.as_ptr() as *const u8,
+                command.len() * std::mem::size_of::<u16>(),
+            );
+            let status = RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+            if status == 0 {
+                Ok(true)
+            } else {
+                Err(format!("Не удалось включить автозапуск (код {status})"))
+            }
+        } else {
+            let status = RegDeleteValueW(key, name.as_ptr());
+            // ERROR_FILE_NOT_FOUND (2) means it was already disabled.
+            if status == 0 || status == 2 {
+                Ok(false)
+            } else {
+                Err(format!("Не удалось выключить автозапуск (код {status})"))
+            }
+        };
+
+        RegCloseKey(key);
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn read_autostart() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn write_autostart(_enabled: bool) -> Result<bool, String> {
+    Err("Автозапуск поддерживается только в Windows".to_string())
+}
+
 fn load_gap(app: &tauri::AppHandle) -> f64 {
     let p = gap_path(app);
     std::fs::read_to_string(&p)
@@ -1142,6 +1256,20 @@ fn set_config(app: tauri::AppHandle, state: State<'_, AppState>, new_config: App
     let mut config = lock(&state.config);
     *config = merged.clone();
     save_config(&app, &merged);
+    // Other webviews keep their own copy of AppConfig. Without this event the
+    // chat window would still show a missing provider key after the settings
+    // window saved one.
+    let _ = app.emit("config-changed", ());
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    read_autostart()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    write_autostart(enabled)
 }
 
 #[tauri::command]
@@ -1333,6 +1461,8 @@ fn main() {
             set_theme,
             get_config,
             set_config,
+            get_autostart,
+            set_autostart,
             get_workdir,
             set_workdir,
             backend_status,
@@ -1448,6 +1578,13 @@ mod tests {
         let merged = merge_config(&on_disk, AppConfig::default());
         assert_eq!(merged.stt.unwrap()["provider"], serde_json::json!("local"));
         assert_eq!(merged.tts.unwrap()["speaker"], serde_json::json!("eugene"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_command_quotes_the_executable_path() {
+        let cmd = autostart_command_for(Path::new(r"C:\Program Files\Jarvis\jarvis.exe"));
+        assert_eq!(cmd, "\"C:\\Program Files\\Jarvis\\jarvis.exe\"");
     }
 
     #[test]

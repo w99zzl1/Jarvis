@@ -56,6 +56,9 @@ jobs:
       - name: Security contract (token and CORS)
         run: python tests/test_security.py
 
+      - name: Speech settings contract (STT/autostart)
+        run: python tests/test_stt_settings.py
+
       - name: Import the backend
         run: python -c "import server.main; print('server import OK')"
 

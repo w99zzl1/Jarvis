@@ -3,13 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { normalizeTheme, THEME_OPTIONS, type ThemeId } from "../theme";
 import {
+  DEFAULT_STT_CONFIG,
   DEFAULT_TTS_CONFIG,
   getConfig,
+  getSTTConfig,
   normalizeConfig,
   playAudioFromBase64,
   previewTTS,
   setConfig,
+  setSTTConfig,
+  STT_LOCAL_MODELS,
   type AppConfig,
+  type STTConfig,
   type TTSConfig,
 } from "../api";
 import {
@@ -23,9 +28,11 @@ import {
 } from "../ttsVoices";
 
 /**
- * Settings window in the Linear/Raycast desktop style from the supplied mockup.
- * Live: theme, opacity and the Silero voice controls. Every other row is a
- * visual stub and is labelled as such in the UI.
+ * Settings window in the Linear/Raycast desktop style.
+ *
+ * Every control here is wired to a real backend: Windows autostart, theme,
+ * opacity, speech recognition (Groq cloud or offline faster-whisper) and the
+ * local Silero voice. There are no visual placeholders.
  */
 
 export interface SettingsViewProps {
@@ -210,7 +217,6 @@ const SETTINGS_CSS = `
 .set-row-title { font-size: 12.5px; font-weight: 500; color: #e4e4e7; line-height: 1.3; }
 .set-row-hint { margin-top: 3px; font-size: 11px; line-height: 1.35; color: #71717a; }
 .set-row-hint-error { color: #fb7185; }
-.set-row-label { font-size: 12px; color: #a1a1aa; }
 .set-row-button {
   width: 100%;
   font-family: inherit;
@@ -220,19 +226,37 @@ const SETTINGS_CSS = `
   border: 0;
   cursor: pointer;
 }
-.set-stub-badge {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 5px;
+.set-row-button:disabled { opacity: .6; cursor: wait; }
+.set-key-wrap { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+.set-key-row { display: flex; align-items: center; gap: 8px; }
+.set-key-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
   font-family: 'JetBrains Mono', Menlo, monospace;
-  font-size: 8.5px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #71717a;
+  font-size: 11px;
+  color: #e4e4e7;
   background: rgba(255,255,255,0.04);
-  border: 1px solid rgba(255,255,255,0.07);
-  border-radius: 3px;
-  vertical-align: middle;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  outline: none;
+}
+.set-key-input::placeholder { color: #52525b; }
+.set-key-input:focus { border-color: rgba(52,211,153,0.5); }
+.set-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'JetBrains Mono', Menlo, monospace;
+  font-size: 11px;
+  color: #34d399;
+}
+.set-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(16,185,129,0.6);
 }
 .set-btn-test {
   flex-shrink: 0;
@@ -277,7 +301,7 @@ const SETTINGS_CSS = `
   box-shadow: 0 1px 3px rgba(0,0,0,0.35);
 }
 
-/* Select-like stubs */
+/* Select-like controls (native <select> layered over a styled shell) */
 .set-select {
   display: flex;
   align-items: center;
@@ -297,8 +321,8 @@ const SETTINGS_CSS = `
 .set-select-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .set-select-caret { flex-shrink: 0; width: 12px; height: 12px; color: #71717a; }
 .set-select-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; }
-/* Native select sits invisibly on top of the styled shell: real two-option
-   picker, identical footprint and hover treatment to the other stubs. */
+/* Native select sits invisibly on top of the styled shell, so the picker keeps
+   the compact footprint while remaining a real, accessible control. */
 .set-select-wrap { position: relative; }
 .set-select-native {
   position: absolute;
@@ -348,19 +372,6 @@ const SETTINGS_CSS = `
   background: #10b981;
   box-shadow: 0 0 0 3px rgba(16,185,129,0.15);
   cursor: pointer;
-}
-
-/* Keyboard shortcuts */
-.set-kbd-group { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
-.set-kbd-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #a1a1aa; }
-.set-kbd {
-  padding: 2px 8px;
-  font-family: 'JetBrains Mono', Menlo, monospace;
-  font-size: 11px;
-  color: #d4d4d8;
-  background: rgba(255,255,255,0.06);
-  border: 1px solid rgba(255,255,255,0.1);
-  border-radius: 4px;
 }
 
 /* Footer */
@@ -415,7 +426,7 @@ const SETTINGS_CSS = `
 .set-btn-save kbd { font-family: 'JetBrains Mono', Menlo, monospace; font-size: 10px; opacity: .6; }
 `;
 
-type TabId = "general" | "voice" | "agent";
+type TabId = "general" | "voice";
 
 function TabIcon({ name }: { name: TabId }) {
   if (name === "voice") {
@@ -428,24 +439,12 @@ function TabIcon({ name }: { name: TabId }) {
       </svg>
     );
   }
-  if (name === "agent") {
-    return (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <polyline points="16 18 22 12 16 6" />
-        <polyline points="8 6 2 12 8 18" />
-      </svg>
-    );
-  }
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1.08-1.51V3a2 2 0 0 1 4 0v.09A1.65 1.65 0 0 0 15.17 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
     </svg>
   );
-}
-
-function StubBadge() {
-  return <span className="set-stub-badge">заглушка</span>;
 }
 
 function Toggle({ on = false }: { on?: boolean }) {
@@ -460,21 +459,18 @@ function SettingRow({
   title,
   hint,
   on,
-  live = false,
+  disabled = false,
   onChange,
 }: {
   title: string;
   hint?: string;
   on: boolean;
-  live?: boolean;
+  disabled?: boolean;
   onChange?: (value: boolean) => void;
 }) {
   const copy = (
     <span className="set-row-copy">
-      <span className="set-row-title">
-        {title}
-        {!live && <StubBadge />}
-      </span>
+      <span className="set-row-title">{title}</span>
       {hint && <span className="set-row-hint">{hint}</span>}
     </span>
   );
@@ -494,6 +490,7 @@ function SettingRow({
       className="set-row set-row-button"
       onClick={() => onChange(!on)}
       aria-pressed={on}
+      disabled={disabled}
     >
       {copy}
       <Toggle on={on} />
@@ -506,24 +503,74 @@ function Group({ title, right, children }: { title: string; right?: string; chil
     <div className="set-group">
       <div className="set-group-head">
         <h3>{title}</h3>
-        {right && <span className={right === "ONLINE" ? "online" : ""}>{right}</span>}
+        {right && (
+          <span className={right === "ONLINE" || right === "GROQ" ? "online" : ""}>{right}</span>
+        )}
       </div>
       <div className="set-group-body">{children}</div>
     </div>
   );
 }
 
-function SelectStub({ text, dot, wide = false }: { text: string; dot?: string; wide?: boolean }) {
+/** Compact select with the same footprint as the rest of the settings rows. */
+function OptionSelect({
+  value,
+  options,
+  onChange,
+  disabled,
+  dot,
+  title,
+}: {
+  value: string;
+  options: readonly { value: string; label: string }[];
+  onChange: (value: string) => void;
+  disabled?: boolean;
+  dot?: string;
+  title?: string;
+}) {
+  const current = options.find((option) => option.value === value);
   return (
-    <button type="button" className="set-select" style={wide ? { maxWidth: 220 } : undefined}>
+    <div className="set-select set-select-wrap" title={title}>
       {dot && <span className="set-select-dot" style={{ background: dot }} />}
-      <span className="set-select-text">{text}</span>
+      <span className="set-select-text">{current?.label ?? value}</span>
       <svg className="set-select-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <path d="M19 9l-7 7-7-7" />
       </svg>
-    </button>
+      <select
+        className="set-select-native"
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={title ?? undefined}
+      >
+        {!current && <option value={value}>{value}</option>}
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+    </div>
   );
 }
+
+const STT_PROVIDER_OPTIONS = [
+  { value: "groq", label: "Groq (облако)" },
+  { value: "local", label: "Локально (офлайн)" },
+] as const;
+
+const STT_MODEL_OPTIONS = STT_LOCAL_MODELS.map((model) => ({
+  value: model,
+  label: model,
+}));
+
+const STT_LANGUAGE_OPTIONS = [
+  { value: "ru", label: "Русский" },
+  { value: "en", label: "English" },
+] as const;
+
+const STT_DEVICE_OPTIONS = [
+  { value: "cpu", label: "CPU" },
+  { value: "cuda", label: "CUDA (GPU)" },
+] as const;
 
 function ThemeSelect({ value, onChange }: { value: ThemeId; onChange: (theme: ThemeId) => void }) {
   const current = THEME_OPTIONS.find((option) => option.id === value) ?? THEME_OPTIONS[0];
@@ -629,16 +676,6 @@ function RateSelect({
   );
 }
 
-function KbdRows() {
-  return (
-    <div className="set-kbd-group">
-      <div className="set-kbd-row"><span>Глобальный вызов окна</span><kbd className="set-kbd">Alt + Space</kbd></div>
-      <div className="set-kbd-row"><span>Push-to-Talk (Голос)</span><kbd className="set-kbd">Space (Hold)</kbd></div>
-      <div className="set-kbd-row"><span>Переключение Core / Voice</span><kbd className="set-kbd">Tab</kbd></div>
-    </div>
-  );
-}
-
 export default function SettingsView({
   opacity,
   theme,
@@ -652,7 +689,24 @@ export default function SettingsView({
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  const [stt, setStt] = useState<STTConfig>(DEFAULT_STT_CONFIG);
+  const [sttSaving, setSttSaving] = useState(false);
+  const [sttError, setSttError] = useState<string | null>(null);
+
+  const [configReady, setConfigReady] = useState(false);
+  const [groqKey, setGroqKey] = useState("");
+  const [keyDraft, setKeyDraft] = useState("");
+  const [editingKey, setEditingKey] = useState(false);
+  const [keySaving, setKeySaving] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
+
+  const [autostart, setAutostart] = useState(false);
+  const [autostartSaving, setAutostartSaving] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+
   const ttsRef = useRef<TTSConfig>(DEFAULT_TTS_CONFIG);
+  const sttRef = useRef<STTConfig>(DEFAULT_STT_CONFIG);
+  const sttRequestRef = useRef(0);
   const configRef = useRef<AppConfig>(normalizeConfig({}));
   const configReadyRef = useRef(false);
 
@@ -664,17 +718,119 @@ export default function SettingsView({
         configRef.current = cfg;
         ttsRef.current = cfg.tts;
         setTts(cfg.tts);
+        setGroqKey(cfg.api_keys.groq ?? "");
       })
       .catch(() => {
         // Plain browser dev: keep the defaults, let the controls render.
         if (!cancelled) configRef.current = normalizeConfig({});
       })
       .finally(() => {
-        if (!cancelled) configReadyRef.current = true;
+        if (!cancelled) {
+          configReadyRef.current = true;
+          setConfigReady(true);
+        }
       });
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSTTConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        sttRef.current = cfg;
+        setStt(cfg);
+      })
+      .catch(() => {
+        // Keep the defaults when the backend is not reachable (browser dev).
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<boolean>("get_autostart")
+      .then((enabled) => {
+        if (!cancelled) setAutostart(enabled);
+      })
+      .catch(() => {
+        // Not running under Tauri.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updateSTT = useCallback((patch: Partial<STTConfig>) => {
+    const next: STTConfig = { ...sttRef.current, ...patch };
+    sttRef.current = next;
+    setStt(next);
+    setSttError(null);
+    setSttSaving(true);
+
+    const requestId = ++sttRequestRef.current;
+    void setSTTConfig(next)
+      .then((saved) => {
+        // Ignore an older response that lost the race with a newer choice.
+        if (requestId !== sttRequestRef.current) return;
+        sttRef.current = saved;
+        setStt(saved);
+      })
+      .catch((err) => {
+        console.error("Failed to save STT settings", err);
+        if (requestId === sttRequestRef.current) {
+          setSttError("Не удалось сохранить настройки распознавания");
+        }
+      })
+      .finally(() => {
+        if (requestId === sttRequestRef.current) setSttSaving(false);
+      });
+  }, []);
+
+  const saveGroqKey = useCallback(async () => {
+    const key = keyDraft.trim();
+    if (!key) {
+      setKeyError("Введите API-ключ Groq");
+      return;
+    }
+    setKeySaving(true);
+    setKeyError(null);
+    try {
+      const next: AppConfig = {
+        ...configRef.current,
+        api_keys: { ...configRef.current.api_keys, groq: key },
+      };
+      await setConfig(next);
+      configRef.current = next;
+      setGroqKey(key);
+      setKeyDraft("");
+      setEditingKey(false);
+    } catch (err) {
+      console.error("Failed to save Groq key", err);
+      setKeyError("Не удалось сохранить ключ");
+    } finally {
+      setKeySaving(false);
+    }
+  }, [keyDraft]);
+
+  const toggleAutostart = useCallback(async (enabled: boolean) => {
+    setAutostartSaving(true);
+    setAutostartError(null);
+    try {
+      const next = await invoke<boolean>("set_autostart", { enabled });
+      setAutostart(next);
+    } catch (err) {
+      console.error("Failed to change autostart", err);
+      setAutostartError(
+        typeof err === "string" ? err : "Не удалось изменить автозапуск",
+      );
+    } finally {
+      setAutostartSaving(false);
+    }
   }, []);
 
   const updateTTS = useCallback((patch: Partial<TTSConfig>) => {
@@ -729,10 +885,13 @@ export default function SettingsView({
     }
   }, []);
 
+  const hasGroqKey = groqKey.trim().length > 0;
+  const showKeyInput =
+    configReady && stt.provider === "groq" && (!hasGroqKey || editingKey);
+
   const tabs: { id: TabId; label: string }[] = [
     { id: "general", label: "Основные" },
-    { id: "voice", label: "Голос & DSP" },
-    { id: "agent", label: "AI Агент" },
+    { id: "voice", label: "Голос" },
   ];
 
   return (
@@ -787,15 +946,17 @@ export default function SettingsView({
           <main className="set-main">
             {tab === "general" && (
               <>
-                <Group title="СИСТЕМА И ОКНО" right="RAYCAST UI">
-                  <SettingRow title="Автозапуск с Windows" hint="Запуск утилиты в трей при старте системы" on />
-                  <SettingRow title="Поверх всех окон (Always on Top)" hint="Фиксировать окно 400×800 во время кодинга" on />
-                  <SettingRow title="Скрывать окно при потере фокуса" hint="Быстрое сворачивание как в Raycast Spotlight" on={false} />
+                <Group title="СИСТЕМА" right="WINDOWS">
+                  <SettingRow
+                    title="Автозапуск с Windows"
+                    hint={autostartError ?? "Запускать Jarvis в трее при входе в систему"}
+                    on={autostart}
+                    disabled={autostartSaving}
+                    onChange={toggleAutostart}
+                  />
                 </Group>
 
                 <Group title="ГРАФИКА И СТИЛЬ">
-                  <SettingRow title="Аппаратное ускорение (GPU)" hint="Рендеринг анимаций через WebGL & Direct3D" on />
-                  <SettingRow title="Звуковой отклик интерфейса" hint="Тихие тактильные щелчки при отправке команд" on={false} />
                   <div className="set-row">
                     <span className="set-row-copy">
                       <span className="set-row-title">Тема оформления</span>
@@ -818,21 +979,182 @@ export default function SettingsView({
                     />
                   </div>
                 </Group>
-
-                <Group title="ГОРЯЧИЕ КЛАВИШИ">
-                  <KbdRows />
-                </Group>
               </>
             )}
 
             {tab === "voice" && (
               <>
+                <Group
+                  title="РАСПОЗНАВАНИЕ РЕЧИ (STT)"
+                  right={
+                    stt.provider === "groq"
+                      ? hasGroqKey
+                        ? "GROQ"
+                        : "НУЖЕН КЛЮЧ"
+                      : "ОФЛАЙН"
+                  }
+                >
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Движок распознавания</span>
+                      <span className={`set-row-hint${sttError ? " set-row-hint-error" : ""}`}>
+                        {sttError
+                          ? sttError
+                          : stt.provider === "groq"
+                            ? "Облако Groq; локальная модель подстрахует при сбое сети или ключа"
+                            : "Полностью офлайн на этом компьютере, без интернета"}
+                      </span>
+                    </span>
+                    <OptionSelect
+                      value={stt.provider}
+                      options={STT_PROVIDER_OPTIONS}
+                      title="Движок распознавания речи"
+                      disabled={sttSaving}
+                      dot={
+                        stt.provider === "groq" && !hasGroqKey ? "#f59e0b" : "#34d399"
+                      }
+                      onChange={(value) =>
+                        updateSTT({ provider: value === "local" ? "local" : "groq" })
+                      }
+                    />
+                  </div>
+
+                  {stt.provider === "groq" &&
+                    configReady &&
+                    (showKeyInput ? (
+                      <div className="set-key-wrap">
+                        <span className="set-row-copy">
+                          <span className="set-row-title">API-ключ Groq</span>
+                          <span className={`set-row-hint${keyError ? " set-row-hint-error" : ""}`}>
+                            {keyError ??
+                              "Один ключ для моделей чата и распознавания — вводить дважды не нужно"}
+                          </span>
+                        </span>
+                        <div className="set-key-row">
+                          <input
+                            className="set-key-input"
+                            type="password"
+                            value={keyDraft}
+                            placeholder="gsk_…"
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-label="API-ключ Groq"
+                            onChange={(e) => setKeyDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void saveGroqKey();
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="set-btn-test"
+                            onClick={() => void saveGroqKey()}
+                            disabled={keySaving || !keyDraft.trim()}
+                          >
+                            {keySaving ? "Сохранение…" : "Сохранить"}
+                          </button>
+                        </div>
+                        {hasGroqKey && (
+                          <button
+                            type="button"
+                            className="set-btn-reset"
+                            style={{ alignSelf: "flex-start", padding: "2px 0" }}
+                            onClick={() => {
+                              setEditingKey(false);
+                              setKeyDraft("");
+                              setKeyError(null);
+                            }}
+                          >
+                            Отмена
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="set-row">
+                        <span className="set-row-copy">
+                          <span className="set-row-title">API-ключ Groq</span>
+                          <span className="set-row-hint">
+                            Сохранён и общий для моделей чата и распознавания
+                          </span>
+                        </span>
+                        <div className="set-key-row" style={{ flexShrink: 0 }}>
+                          <span className="set-status">
+                            <span className="set-status-dot" />
+                            Подключён
+                          </span>
+                          <button
+                            type="button"
+                            className="set-btn-test"
+                            onClick={() => {
+                              setEditingKey(true);
+                              setKeyDraft("");
+                              setKeyError(null);
+                            }}
+                          >
+                            Изменить
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Локальная модель</span>
+                      <span className="set-row-hint">
+                        {stt.provider === "groq"
+                          ? "Резервная расшифровка, если ключ или сеть недоступны"
+                          : "Используется для офлайн-распознавания"}
+                      </span>
+                    </span>
+                    <OptionSelect
+                      value={stt.model}
+                      options={STT_MODEL_OPTIONS}
+                      title="Локальная модель распознавания"
+                      disabled={sttSaving}
+                      onChange={(model) => updateSTT({ model })}
+                    />
+                  </div>
+
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Устройство</span>
+                      <span className="set-row-hint">
+                        CPU работает везде; CUDA требует видеокарту NVIDIA
+                      </span>
+                    </span>
+                    <OptionSelect
+                      value={stt.device}
+                      options={STT_DEVICE_OPTIONS}
+                      title="Устройство для локальной модели"
+                      disabled={sttSaving}
+                      onChange={(device) =>
+                        updateSTT({
+                          device,
+                          compute_type: device === "cuda" ? "float16" : "int8",
+                        })
+                      }
+                    />
+                  </div>
+
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Язык</span>
+                      <span className="set-row-hint">Язык речи, которую нужно распознавать</span>
+                    </span>
+                    <OptionSelect
+                      value={stt.language}
+                      options={STT_LANGUAGE_OPTIONS}
+                      title="Язык распознавания"
+                      disabled={sttSaving}
+                      onChange={(language) => updateSTT({ language })}
+                    />
+                  </div>
+                </Group>
+
                 <Group title="ОЗВУЧИВАНИЕ (TTS)" right={tts.enabled ? "ONLINE" : "OFF"}>
                   <SettingRow
                     title="Озвучивать ответы голосом"
                     hint="Локальный Silero TTS — синтез на этом компьютере, без интернета"
                     on={tts.enabled}
-                    live
                     onChange={(value) => updateTTS({ enabled: value })}
                   />
                   <div className="set-row">
@@ -867,47 +1189,6 @@ export default function SettingsView({
                     >
                       {previewing ? "Синтез…" : "Прослушать"}
                     </button>
-                  </div>
-                </Group>
-
-                <Group title="ОБРАБОТКА РЕЧИ (DSP)">
-                  <SettingRow title="Интеллектуальное шумоподавление (RNNoise)" hint="Фильтрация клавиатурных кликов и вентиляторов" on />
-                  <SettingRow title="Детектор активности голоса (VAD)" hint="Автоматический старт транскрипции без нажатия кнопок" on />
-                  <SettingRow title="Подавление эха (Acoustic Echo Cancellation)" hint="Предотвращает закольцовывание звука из колонок" on />
-                </Group>
-
-                <Group title="УСТРОЙСТВО ВВОДА">
-                  <div className="set-row">
-                    <span className="set-row-label">Микрофон: <StubBadge /></span>
-                    <SelectStub text="Системный микрофон" wide />
-                  </div>
-                  <div className="set-slider-wrap">
-                    <div className="set-slider-head">
-                      <span>Входной уровень (Gain) <StubBadge /></span>
-                      <em>82%</em>
-                    </div>
-                    <input className="set-slider" type="range" min={0} max={100} defaultValue={82} />
-                  </div>
-                </Group>
-              </>
-            )}
-
-            {tab === "agent" && (
-              <>
-                <Group title="АВТОНОМНОСТЬ И БЕЗОПАСНОСТЬ">
-                  <SettingRow title="Авто-применение патчей (Auto-Diff)" hint="Вносить изменения в код без ручного подтверждения" on={false} />
-                  <SettingRow title="Подтверждать команды терминала" hint="Запрашивать разрешение перед запуском скриптов в PowerShell" on />
-                  <SettingRow title="Стриминг токенов в реальном времени" hint="Посимвольный вывод ответа нейросети" on />
-                </Group>
-
-                <Group title="МОДЕЛЬ ПО УМОЛЧАНИЮ">
-                  <div className="set-row">
-                    <span className="set-row-label">Основной агент: <StubBadge /></span>
-                    <SelectStub text="Nvidia / Nemotron 3.5" dot="var(--jarvis-settings-soft)" wide />
-                  </div>
-                  <div className="set-row">
-                    <span className="set-row-label">Быстрый войс-ассистент: <StubBadge /></span>
-                    <SelectStub text="gemini-2.0-flash" dot="var(--jarvis-settings-cyan)" wide />
                   </div>
                 </Group>
               </>

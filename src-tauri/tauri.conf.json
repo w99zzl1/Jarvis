@@ -59,7 +59,7 @@
     "targets": ["nsis"],
     "publisher": "Jarvis",
     "copyright": "Copyright (c) 2026 Samsonov",
-    "license": "MIT",
+    "license": "PolyForm-Noncommercial-1.0.0",
     "category": "Productivity",
     "shortDescription": "A desktop AI assistant for Windows",
     "longDescription": "Jarvis is a desktop AI assistant: a compact orb that opens into a chat console with local tools for files, shell, search and disk analysis.",

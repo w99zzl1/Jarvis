@@ -204,4 +204,6 @@ commit `api_keys.json`, `backend-dist/`, `jarvis_disk.pyd` or anything under
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright © 2026 Samsonov.
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — see [LICENSE](LICENSE). Copyright (c) 2026 Samsonov.
+
+Commercial use is not permitted under this license. Contact the copyright holder for a separate commercial license.

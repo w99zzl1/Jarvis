@@ -210,4 +210,6 @@ Issues и pull requests приветствуются. Это хобби-прое
 
 ## Лицензия
 
-MIT — см. [LICENSE](LICENSE). Copyright © 2026 Samsonov.
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — см. [LICENSE](LICENSE). Copyright (c) 2026 Samsonov.
+
+Коммерческое использование по этой лицензии не разрешено. Для коммерческой лицензии свяжитесь с правообладателем.

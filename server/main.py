@@ -278,6 +278,16 @@ class TTSConfigRequest(BaseModel):
     device: str | None = None  # cpu, cuda
 
 
+class TTSPreviewRequest(BaseModel):
+    """Audition a voice in the settings window without persisting it."""
+    text: str | None = None
+    model_id: str | None = None
+    speaker: str | None = None
+    language: str | None = None
+    sample_rate: int | None = None
+    device: str | None = None
+
+
 @app.get("/settings/stt")
 async def get_stt_settings():
     """Get current STT configuration."""
@@ -351,6 +361,31 @@ async def update_tts_settings(req: TTSConfigRequest):
     except Exception:
         pass
     return {"success": True, "config": tts}
+
+
+@app.post("/settings/tts/preview")
+async def preview_tts_settings(req: TTSPreviewRequest):
+    """Synthesize a short sample of the requested (or saved) voice.
+
+    The settings window calls this for the "Прослушать" button. It never writes
+    the config: the UI persists the choice through Tauri's set_config.
+    """
+    from shared.config_loader import get_tts_config
+    from server.routes.chat import synthesize_preview
+
+    cfg = get_tts_config()
+    for field in ("model_id", "speaker", "language", "sample_rate", "device"):
+        value = getattr(req, field)
+        if value is not None:
+            cfg[field] = value
+
+    audio = synthesize_preview(req.text, cfg)
+    if not audio:
+        return JSONResponse(
+            status_code=503,
+            content={"success": False, "error": "TTS engine is unavailable"},
+        )
+    return {"success": True, "audio": audio}
 
 
 # ============================================================================

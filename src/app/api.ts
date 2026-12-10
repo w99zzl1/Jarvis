@@ -570,6 +570,26 @@ export function playAudioFromBase64(base64: string): Promise<void> {
   });
 }
 
+/**
+ * Synthesize a short sample with the given Silero config.
+ *
+ * Used by the settings window so the user can hear a voice before choosing it.
+ * Returns null when the local engine is unavailable (for example on a dev
+ * machine without `silero-tts`); the caller shows a hint instead of throwing.
+ */
+export async function previewTTS(config: TTSConfig, text?: string): Promise<string | null> {
+  try {
+    const res = await apiFetch<{ success: boolean; audio?: string }>("/settings/tts/preview", {
+      method: "POST",
+      body: JSON.stringify({ ...config, text }),
+    });
+    return res.audio ?? null;
+  } catch (err) {
+    console.error("TTS preview failed", err);
+    return null;
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   await waitForBackend();
   const res = await fetch(`${API_BASE}${path}`, {

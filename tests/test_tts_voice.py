@@ -119,10 +119,43 @@ def test_fake_synthesis_returns_wav():
         chat._get_tts_model = original_model
 
 
+def test_preview_uses_explicit_config():
+    original_model = chat._get_tts_model
+    try:
+        seen = {}
+
+        def fake_model(config=None):
+            seen["config"] = config
+            return FakeTTSModel()
+
+        chat._get_tts_model = fake_model
+        cfg = {
+            "provider": "silero",
+            "enabled": True,
+            "model_id": "v4_ru",
+            "language": "ru",
+            "speaker": "baya",
+            "sample_rate": 48000,
+        }
+        audio = chat.synthesize_preview(None, cfg)
+        check("tts preview: audio returned", bool(audio))
+        check(
+            "tts preview: explicit config is honoured",
+            seen.get("config", {}).get("speaker") == "baya",
+        )
+        check(
+            "tts preview: russian sample text",
+            "Джарвис" in chat.PREVIEW_TEXT["ru"],
+        )
+    finally:
+        chat._get_tts_model = original_model
+
+
 def test_explicit_contract_in_source():
     api = (ROOT / "src" / "app" / "api.ts").read_text(encoding="utf-8")
     hook = (ROOT / "src" / "app" / "useChat.ts").read_text(encoding="utf-8")
     voice = (ROOT / "src" / "app" / "components" / "VoiceCore.tsx").read_text(encoding="utf-8")
+    settings = (ROOT / "src" / "app" / "components" / "SettingsView.tsx").read_text(encoding="utf-8")
     backend = (ROOT / "server" / "main.py").read_text(encoding="utf-8")
     code_route = (ROOT / "server" / "routes" / "code_agent.py").read_text(encoding="utf-8")
 
@@ -130,6 +163,9 @@ def test_explicit_contract_in_source():
     check("contract: voice mode requests speech", 'mode === "voice"' in voice and ', true)' in voice)
     check("contract: backend accepts synthesize_speech", "synthesize_speech: bool = False" in backend)
     check("contract: code agent stays silent", '"audio": None' in code_route)
+    check("contract: settings window exposes the voice picker", "VoiceSelect" in settings)
+    check("contract: settings window can audition a voice", "previewTTS" in settings)
+    check("contract: preview endpoint exists", '"/settings/tts/preview"' in backend)
 
 
 def main():
@@ -139,6 +175,7 @@ def main():
     test_voice_mode_gate()
     test_disabled_and_unknown_provider()
     test_fake_synthesis_returns_wav()
+    test_preview_uses_explicit_config()
     test_explicit_contract_in_source()
     print("\nFAILED:", len(FAILED))
     for name in FAILED:

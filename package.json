@@ -2,7 +2,7 @@
   "name": "jarvis",
   "version": "0.1.0-beta.1",
   "description": "Jarvis - a desktop AI assistant for Windows",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

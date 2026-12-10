@@ -1,9 +1,31 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { normalizeTheme, THEME_OPTIONS, type ThemeId } from "../theme";
+import {
+  DEFAULT_TTS_CONFIG,
+  getConfig,
+  normalizeConfig,
+  playAudioFromBase64,
+  previewTTS,
+  setConfig,
+  type AppConfig,
+  type TTSConfig,
+} from "../api";
+import {
+  currentVoiceKey,
+  isKnownVoice,
+  parseVoiceKey,
+  SAMPLE_RATES,
+  TTS_MODELS,
+  voiceKey,
+  voiceLabel,
+} from "../ttsVoices";
 
 /**
  * Settings window in the Linear/Raycast desktop style from the supplied mockup.
- * Theme and opacity are live; every other control stays a visual stub.
+ * Live: theme, opacity and the Silero voice controls. Every other row is a
+ * visual stub and is labelled as such in the UI.
  */
 
 export interface SettingsViewProps {
@@ -187,7 +209,46 @@ const SETTINGS_CSS = `
 .set-row-copy { display: flex; flex-direction: column; padding-right: 12px; }
 .set-row-title { font-size: 12.5px; font-weight: 500; color: #e4e4e7; line-height: 1.3; }
 .set-row-hint { margin-top: 3px; font-size: 11px; line-height: 1.35; color: #71717a; }
+.set-row-hint-error { color: #fb7185; }
 .set-row-label { font-size: 12px; color: #a1a1aa; }
+.set-row-button {
+  width: 100%;
+  font-family: inherit;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.set-stub-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  font-family: 'JetBrains Mono', Menlo, monospace;
+  font-size: 8.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #71717a;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.07);
+  border-radius: 3px;
+  vertical-align: middle;
+}
+.set-btn-test {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #d4d4d8;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color .15s, color .15s;
+}
+.set-btn-test:hover:not(:disabled) { background: rgba(255,255,255,0.09); color: #fff; }
+.set-btn-test:disabled { opacity: .5; cursor: not-allowed; }
 
 /* Seamless toggle */
 .set-toggle-track {
@@ -383,6 +444,10 @@ function TabIcon({ name }: { name: TabId }) {
   );
 }
 
+function StubBadge() {
+  return <span className="set-stub-badge">заглушка</span>;
+}
+
 function Toggle({ on = false }: { on?: boolean }) {
   return (
     <span className={`set-toggle-track${on ? " is-on" : ""}`} aria-hidden="true">
@@ -391,15 +456,48 @@ function Toggle({ on = false }: { on?: boolean }) {
   );
 }
 
-function SettingRow({ title, hint, on }: { title: string; hint?: string; on: boolean }) {
-  return (
-    <label className="set-row">
-      <span className="set-row-copy">
-        <span className="set-row-title">{title}</span>
-        {hint && <span className="set-row-hint">{hint}</span>}
+function SettingRow({
+  title,
+  hint,
+  on,
+  live = false,
+  onChange,
+}: {
+  title: string;
+  hint?: string;
+  on: boolean;
+  live?: boolean;
+  onChange?: (value: boolean) => void;
+}) {
+  const copy = (
+    <span className="set-row-copy">
+      <span className="set-row-title">
+        {title}
+        {!live && <StubBadge />}
       </span>
+      {hint && <span className="set-row-hint">{hint}</span>}
+    </span>
+  );
+
+  if (!onChange) {
+    return (
+      <div className="set-row">
+        {copy}
+        <Toggle on={on} />
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="set-row set-row-button"
+      onClick={() => onChange(!on)}
+      aria-pressed={on}
+    >
+      {copy}
       <Toggle on={on} />
-    </label>
+    </button>
   );
 }
 
@@ -453,6 +551,84 @@ function ThemeSelect({ value, onChange }: { value: ThemeId; onChange: (theme: Th
   );
 }
 
+function VoiceSelect({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: TTSConfig;
+  disabled?: boolean;
+  onChange: (choice: { model_id: string; language: string; speaker: string }) => void;
+}) {
+  const current = currentVoiceKey(value);
+  const known = isKnownVoice(value);
+  return (
+    <div className="set-select set-select-wrap" title="Голос Silero">
+      <span className="set-select-dot" style={{ background: "#34d399" }} />
+      <span className="set-select-text">{voiceLabel(value)}</span>
+      <svg className="set-select-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M19 9l-7 7-7-7" />
+      </svg>
+      <select
+        className="set-select-native"
+        value={current}
+        disabled={disabled}
+        onChange={(e) => {
+          const choice = parseVoiceKey(e.target.value);
+          if (choice) onChange(choice);
+        }}
+        aria-label="Голос озвучивания"
+      >
+        {!known && <option value={current}>{`${value.model_id} · ${value.speaker}`}</option>}
+        {TTS_MODELS.map((model) => (
+          <optgroup key={model.id} label={model.label}>
+            {model.voices.map((voice) => (
+              <option
+                key={`${model.id}-${voice.speaker}`}
+                value={voiceKey(model.id, model.language, voice.speaker)}
+              >
+                {voice.label}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function RateSelect({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: number;
+  disabled?: boolean;
+  onChange: (rate: number) => void;
+}) {
+  const known = SAMPLE_RATES.includes(value);
+  return (
+    <div className="set-select set-select-wrap" title="Частота дискретизации">
+      <span className="set-select-text">{value / 1000} кГц</span>
+      <svg className="set-select-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M19 9l-7 7-7-7" />
+      </svg>
+      <select
+        className="set-select-native"
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(Number(e.target.value))}
+        aria-label="Частота дискретизации"
+      >
+        {!known && <option value={value}>{value / 1000} кГц</option>}
+        {SAMPLE_RATES.map((rate) => (
+          <option key={rate} value={rate}>{rate / 1000} кГц</option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
 function KbdRows() {
   return (
     <div className="set-kbd-group">
@@ -471,6 +647,88 @@ export default function SettingsView({
   onThemeChange,
 }: SettingsViewProps) {
   const [tab, setTab] = useState<TabId>("general");
+
+  const [tts, setTts] = useState<TTSConfig>(DEFAULT_TTS_CONFIG);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const ttsRef = useRef<TTSConfig>(DEFAULT_TTS_CONFIG);
+  const configRef = useRef<AppConfig>(normalizeConfig({}));
+  const configReadyRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        configRef.current = cfg;
+        ttsRef.current = cfg.tts;
+        setTts(cfg.tts);
+      })
+      .catch(() => {
+        // Plain browser dev: keep the defaults, let the controls render.
+        if (!cancelled) configRef.current = normalizeConfig({});
+      })
+      .finally(() => {
+        if (!cancelled) configReadyRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updateTTS = useCallback((patch: Partial<TTSConfig>) => {
+    if (!configReadyRef.current) return;
+    const next: TTSConfig = { ...ttsRef.current, ...patch };
+    ttsRef.current = next;
+    setTts(next);
+    // Persist the whole AppConfig so api_keys / selected models are untouched.
+    const payload: AppConfig = { ...configRef.current, tts: next };
+    configRef.current = payload;
+    void setConfig(payload).catch((err) => {
+      console.error("Failed to save TTS settings", err);
+    });
+  }, []);
+
+  const onVoiceChange = useCallback(
+    (choice: { model_id: string; language: string; speaker: string }) => {
+      setPreviewError(null);
+      updateTTS(choice);
+    },
+    [updateTTS],
+  );
+
+  const onPreview = useCallback(async () => {
+    if (previewing) return;
+    setPreviewing(true);
+    setPreviewError(null);
+    try {
+      const audio = await previewTTS(ttsRef.current);
+      if (!audio) {
+        setPreviewError("TTS недоступен: не установлен silero-tts или бэкенд не запущен");
+        return;
+      }
+      await playAudioFromBase64(audio);
+    } catch (err) {
+      console.error("TTS preview failed", err);
+      setPreviewError("Не удалось воспроизвести образец");
+    } finally {
+      setPreviewing(false);
+    }
+  }, [previewing]);
+
+  const closeWindow = useCallback(() => {
+    void invoke("hide_settings").catch(() => {});
+  }, []);
+
+  const minimizeWindow = useCallback(() => {
+    try {
+      void getCurrentWindow().minimize();
+    } catch {
+      /* not running under Tauri */
+    }
+  }, []);
+
   const tabs: { id: TabId; label: string }[] = [
     { id: "general", label: "Основные" },
     { id: "voice", label: "Голос & DSP" },
@@ -498,10 +756,10 @@ export default function SettingsView({
             <div className="set-titlebar-right">
               <span className="set-mono set-version">v2.4.1</span>
               <div className="set-win-controls">
-                <button type="button" className="set-win-btn" title="Свернуть">
+                <button type="button" className="set-win-btn" title="Свернуть" onClick={minimizeWindow}>
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M3 8h10v1.2H3z" /></svg>
                 </button>
-                <button type="button" className="set-win-btn close" title="Закрыть">
+                <button type="button" className="set-win-btn close" title="Закрыть" onClick={closeWindow}>
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
                     <path fillRule="evenodd" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
                   </svg>
@@ -569,7 +827,50 @@ export default function SettingsView({
 
             {tab === "voice" && (
               <>
-                <Group title="ОБРАБОТКА РЕЧИ (DSP)" right="ONLINE">
+                <Group title="ОЗВУЧИВАНИЕ (TTS)" right={tts.enabled ? "ONLINE" : "OFF"}>
+                  <SettingRow
+                    title="Озвучивать ответы голосом"
+                    hint="Локальный Silero TTS — синтез на этом компьютере, без интернета"
+                    on={tts.enabled}
+                    live
+                    onChange={(value) => updateTTS({ enabled: value })}
+                  />
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Голос</span>
+                      <span className="set-row-hint">Язык, модель и тембр; применяется со следующей реплики</span>
+                    </span>
+                    <VoiceSelect value={tts} onChange={onVoiceChange} />
+                  </div>
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Частота дискретизации</span>
+                      <span className="set-row-hint">48 кГц — лучшее качество, 8 кГц — самый лёгкий поток</span>
+                    </span>
+                    <RateSelect
+                      value={tts.sample_rate}
+                      onChange={(sample_rate) => updateTTS({ sample_rate })}
+                    />
+                  </div>
+                  <div className="set-row">
+                    <span className="set-row-copy">
+                      <span className="set-row-title">Проверка голоса</span>
+                      <span className={`set-row-hint${previewError ? " set-row-hint-error" : ""}`}>
+                        {previewError ?? "Короткая фраза текущим голосом"}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="set-btn-test"
+                      onClick={onPreview}
+                      disabled={previewing || !tts.enabled}
+                    >
+                      {previewing ? "Синтез…" : "Прослушать"}
+                    </button>
+                  </div>
+                </Group>
+
+                <Group title="ОБРАБОТКА РЕЧИ (DSP)">
                   <SettingRow title="Интеллектуальное шумоподавление (RNNoise)" hint="Фильтрация клавиатурных кликов и вентиляторов" on />
                   <SettingRow title="Детектор активности голоса (VAD)" hint="Автоматический старт транскрипции без нажатия кнопок" on />
                   <SettingRow title="Подавление эха (Acoustic Echo Cancellation)" hint="Предотвращает закольцовывание звука из колонок" on />
@@ -577,12 +878,12 @@ export default function SettingsView({
 
                 <Group title="УСТРОЙСТВО ВВОДА">
                   <div className="set-row">
-                    <span className="set-row-label">Микрофон:</span>
-                    <SelectStub text="Realtek High Definition Audio" wide />
+                    <span className="set-row-label">Микрофон: <StubBadge /></span>
+                    <SelectStub text="Системный микрофон" wide />
                   </div>
                   <div className="set-slider-wrap">
                     <div className="set-slider-head">
-                      <span>Входной уровень (Gain)</span>
+                      <span>Входной уровень (Gain) <StubBadge /></span>
                       <em>82%</em>
                     </div>
                     <input className="set-slider" type="range" min={0} max={100} defaultValue={82} />
@@ -601,11 +902,11 @@ export default function SettingsView({
 
                 <Group title="МОДЕЛЬ ПО УМОЛЧАНИЮ">
                   <div className="set-row">
-                    <span className="set-row-label">Основной агент:</span>
+                    <span className="set-row-label">Основной агент: <StubBadge /></span>
                     <SelectStub text="Nvidia / Nemotron 3.5" dot="var(--jarvis-settings-soft)" wide />
                   </div>
                   <div className="set-row">
-                    <span className="set-row-label">Быстрый войс-ассистент:</span>
+                    <span className="set-row-label">Быстрый войс-ассистент: <StubBadge /></span>
                     <SelectStub text="gemini-2.0-flash" dot="var(--jarvis-settings-cyan)" wide />
                   </div>
                 </Group>
@@ -620,8 +921,8 @@ export default function SettingsView({
             </div>
             <div className="set-footer-actions">
               <button type="button" className="set-btn-reset" onClick={onOpacityReset}>Сброс</button>
-              <button type="button" className="set-btn-save">
-                <span>Сохранить</span>
+              <button type="button" className="set-btn-save" onClick={closeWindow}>
+                <span>Готово</span>
                 <kbd>↵</kbd>
               </button>
             </div>

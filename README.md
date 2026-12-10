@@ -204,5 +204,4 @@ commit `api_keys.json`, `backend-dist/`, `jarvis_disk.pyd` or anything under
 
 ## License
 
-No license is granted yet. The source is published for transparency; all rights
-are reserved. See the repository owner before reusing the code.
+MIT — see [LICENSE](LICENSE). Copyright © 2026 Samsonov.

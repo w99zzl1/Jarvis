@@ -995,6 +995,7 @@ fn show_settings(app: tauri::AppHandle, state: State<'_, AppState>) {
             let x = settings_snap_x((pos.x as f64) / scale, main_w, gap) as i32;
             let y = ((pos.y as f64) / scale).round() as i32;
             let _ = settings.set_position(tauri::LogicalPosition::new(x, y));
+            let _ = settings.unminimize();
             let _ = settings.show();
             let _ = settings.set_focus();
         }
@@ -1104,29 +1105,39 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
     lock(&state.config).clone()
 }
 
-#[tauri::command]
-fn set_config(app: tauri::AppHandle, state: State<'_, AppState>, new_config: AppConfig) {
-    let mut merged = new_config.clone();
+/// Merge a payload from the UI with the config already on disk.
+///
+/// The frontend does not know every field: the workspace is set through its own
+/// command and STT/TTS can be written by the Python API. An omitted field must
+/// therefore keep the on-disk value instead of clearing it. API keys are merged
+/// per key, so an explicit empty string still removes one.
+fn merge_config(on_disk: &AppConfig, new_config: AppConfig) -> AppConfig {
+    let mut merged = new_config;
 
-    // The config file is shared with the Python server, which reads the API
-    // keys from it. Never drop a key the file already has just because this
-    // payload happened to omit it; an explicit empty string still removes it.
-    let on_disk = load_config(&app);
     let mut keys = on_disk.api_keys.clone();
-    for (k, v) in new_config.api_keys.iter() {
+    for (k, v) in merged.api_keys.iter() {
         keys.insert(k.clone(), v.clone());
     }
     keys.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     merged.api_keys = keys;
 
-    // STT/TTS settings may be written by the Python API rather than the UI.
-    // An AppConfig payload that omits them must not delete them on disk.
     if merged.stt.is_none() {
         merged.stt = on_disk.stt.clone();
     }
     if merged.tts.is_none() {
         merged.tts = on_disk.tts.clone();
     }
+    if merged.workdir.is_none() {
+        merged.workdir = on_disk.workdir.clone();
+    }
+
+    merged
+}
+
+#[tauri::command]
+fn set_config(app: tauri::AppHandle, state: State<'_, AppState>, new_config: AppConfig) {
+    let on_disk = load_config(&app);
+    let merged = merge_config(&on_disk, new_config);
 
     let mut config = lock(&state.config);
     *config = merged.clone();
@@ -1408,6 +1419,35 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(cfg.api_keys.get("google").map(String::as_str), Some("g"));
         assert!(cfg.selected_primary.is_none());
+    }
+
+    #[test]
+    fn config_payload_without_workdir_keeps_the_saved_workspace() {
+        let on_disk = AppConfig {
+            workdir: Some(r"D:\Projects".to_string()),
+            ..Default::default()
+        };
+        let incoming = AppConfig {
+            tts: Some(serde_json::json!({"speaker": "baya"})),
+            ..Default::default()
+        };
+
+        let merged = merge_config(&on_disk, incoming);
+        assert_eq!(merged.workdir.as_deref(), Some(r"D:\Projects"));
+        assert_eq!(merged.tts.unwrap()["speaker"], serde_json::json!("baya"));
+    }
+
+    #[test]
+    fn config_payload_without_audio_settings_keeps_python_ones() {
+        let on_disk = AppConfig {
+            stt: Some(serde_json::json!({"provider": "local"})),
+            tts: Some(serde_json::json!({"speaker": "eugene"})),
+            ..Default::default()
+        };
+
+        let merged = merge_config(&on_disk, AppConfig::default());
+        assert_eq!(merged.stt.unwrap()["provider"], serde_json::json!("local"));
+        assert_eq!(merged.tts.unwrap()["speaker"], serde_json::json!("eugene"));
     }
 
     #[test]

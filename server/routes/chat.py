@@ -125,15 +125,22 @@ def _tts_text(text: str) -> str:
     return plain.strip()
 
 
-def _synthesize_tts(text: str, voice_mode: bool = False) -> str | None:
+def _synthesize_tts(
+    text: str,
+    voice_mode: bool = False,
+    config: dict | None = None,
+) -> str | None:
     """Generate speech in memory and return base64-encoded WAV audio.
 
     Called only for main-agent turns that explicitly requested spoken output.
     Silero writes audio directly into RAM — no temporary files on disk.
+
+    ``config`` overrides the saved TTS config; the settings window uses it to
+    audition a voice before persisting the change.
     """
     if not voice_mode:
         return None
-    config = _get_tts_config()
+    config = config or _get_tts_config()
     if not _tts_is_available(config):
         return None
 
@@ -173,6 +180,22 @@ def _synthesize_tts(text: str, voice_mode: bool = False) -> str | None:
     except Exception as e:
         log.warning(f"[TTS] synthesis failed: {e}")
     return None
+
+
+# Shown by the "Прослушать" button in the settings window. Keep them short:
+# the first call also loads the Silero model, which takes a few seconds.
+PREVIEW_TEXT = {
+    "ru": "Привет! Я Джарвис. Так звучит мой голос.",
+    "en": "Hello, I am Jarvis. This is how my voice sounds.",
+}
+
+
+def synthesize_preview(text: str | None = None, config: dict | None = None) -> str | None:
+    """Synthesize a short sample with an explicit config (or the saved one)."""
+    cfg = config if isinstance(config, dict) else _get_tts_config()
+    language = str(cfg.get("language") or "ru").lower()
+    sample = (text or "").strip() or PREVIEW_TEXT.get(language, PREVIEW_TEXT["ru"])
+    return _synthesize_tts(sample, voice_mode=True, config=cfg)
 
 
 def _map_to_sse_event(internal_event: dict) -> dict | None:

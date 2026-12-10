@@ -1373,6 +1373,8 @@ mod tests {
             }),
             workdir: None,
             disabled_tools: Vec::new(),
+            stt: None,
+            tts: None,
         };
 
         let on_disk = serde_json::to_string(&cfg).unwrap();
@@ -1391,6 +1393,8 @@ mod tests {
             selected_primary: None,
             workdir: None,
             disabled_tools: Vec::new(),
+            stt: None,
+            tts: None,
         };
         let on_disk = serde_json::to_string(&cfg).unwrap();
         assert!(on_disk.contains("\"selected_primary\":null"));

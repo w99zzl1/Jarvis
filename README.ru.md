@@ -116,7 +116,7 @@ Jarvis — локальное приложение, и компромиссы з
 
 Что нужно:
 
-* Node.js 18+ и npm
+* Node.js 20+ и npm
 * Rust (stable, toolchain MSVC) с рабочей нагрузкой **Desktop development with
   C++** из Visual Studio Build Tools
 * Python 3.10 x64 (только для тестов и сборки встроенного бэкенда)

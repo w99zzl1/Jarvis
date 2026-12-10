@@ -112,7 +112,7 @@ Jarvis is a local app, with the usual local-app trade-offs:
 
 Prerequisites:
 
-* Node.js 18+ and npm
+* Node.js 20+ and npm
 * Rust (stable, MSVC toolchain) with the **Desktop development with C++**
   workload from Visual Studio Build Tools
 * Python 3.10 x64 (only to run the tests and to build the bundled backend)

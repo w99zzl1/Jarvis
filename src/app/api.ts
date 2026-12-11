@@ -273,6 +273,8 @@ export interface ChatRequestPayload {
   agent_type?: "main" | "code";
   /** Explicit UI signal to speak the main-agent reply with Silero TTS. */
   synthesize_speech?: boolean;
+  /** Voice Mode: keep the answer to 1–2 short sentences (independent of TTS). */
+  voice_mode?: boolean;
   /** Stable id so the backend can keep this conversation's history across turns. */
   conversation_id?: string;
   primary_spec?: ModelSpec;

@@ -4,11 +4,12 @@
 Run:
     python tests/test_voice_mode.py
 
-Covers three things that used to break hands-free use:
-  * a spoken turn gets a two-sentence system-prompt contract;
+Covers four things that used to break hands-free use:
+  * a spoken turn gets a two-sentence system-prompt contract, independent of TTS;
+  * the hard cap never cuts a file path, extension, version or abbreviation;
   * a broken STT settings file cannot kill a streaming session;
-  * the UI keeps the live caption, never drops a voice send while a turn is
-    still finishing, and can silence TTS when the user starts speaking.
+  * the UI keeps the live caption, queues (not drops) a voice send while a turn
+    is still finishing, and can silence TTS when the user starts speaking.
 """
 
 import os
@@ -43,11 +44,11 @@ def test_voice_prompt_contract():
     check("voice prompt: base prompt is preserved", spoken.startswith(base))
     check(
         "voice prompt: answers are limited to two sentences",
-        "two short, natural sentences" in spoken,
+        "one or two very short, natural sentences" in spoken,
     )
     check(
         "voice prompt: no markdown or tool narration",
-        "Do not use lists" in spoken and "Do not narrate tools" in spoken,
+        "Do not use lists" in spoken and "do not narrate tools" in spoken,
     )
     check(
         "voice prompt: applied once even if called twice",
@@ -68,6 +69,29 @@ def test_voice_prompt_contract():
         "voice answer: dots inside paths are not sentence breaks",
         _voice_answer(r"Файл лежит в C:\Users\Samsonov\a.txt на диске.")
         == r"Файл лежит в C:\Users\Samsonov\a.txt на диске.",
+    )
+    # The hard server cap must never damage a technical answer: a drive path or
+    # a known extension disables clamping entirely, so `.mp4` cannot become a
+    # truncated folder name in the overlay/TTS.
+    mp4_path = r"Файл лежит в C:\Users\Samsonov\Desktop\Игры\Top Christmas Songs 2024 (1).mp4"
+    check(
+        "voice answer: a bare .mp4 path is returned whole",
+        _voice_answer(mp4_path) == mp4_path,
+    )
+    with_question = mp4_path + ". Открыть его? Ещё вопрос."
+    check(
+        "voice answer: path replies are never clamped even with more sentences",
+        _voice_answer(with_question) == with_question,
+    )
+    check(
+        "voice answer: a version number is not a sentence break",
+        _voice_answer("Версия 1.2.3 установлена. Всё готово. Плюс ещё.")
+        == "Версия 1.2.3 установлена. Всё готово.",
+    )
+    check(
+        "voice answer: abbreviations are not sentence breaks",
+        _voice_answer("Это диск, т.д. и т.п. Всё готово. Плюс ещё.")
+        == "Это диск, т.д. и т.п. Всё готово.",
     )
     check("voice answer: whitespace is flattened", _voice_answer("Строка\n\nвторая.") == "Строка вторая.")
     check("voice answer: empty stays empty", _voice_answer("") == "")
@@ -113,15 +137,41 @@ def test_source_contract():
         'if (source !== "voice") return;' in hook,
     )
     check("hook: the old turn is stopped before the voice send", "stopAudioPlayback();" in hook)
+    check(
+        "hook: a spoken phrase is queued, not polled",
+        "queuedVoiceRef.current =" in hook and "const queued = queuedVoiceRef.current" in hook,
+    )
+    check(
+        "hook: the queue is flushed by the previous turn's finally",
+        "handleSendRef.current?.(" in hook and "force = false" in hook,
+    )
+    check(
+        "ui: voice sends the voice_mode flag explicitly",
+        'send(t, undefined, "voice", true, true)' in voice
+        and 'chat.send(undefined, undefined, "text", speak, true)' in voice,
+    )
     check("api: playback can be stopped and released", "export function stopAudioPlayback" in api)
 
+    check(
+        "backend: voice_mode is a request field separate from TTS",
+        "voice_mode: bool = False" in main
+        and "voice_mode: bool = False" in chat
+        and "voice_mode=req.voice_mode" in main,
+    )
+    check(
+        "backend: the sentence cap is keyed to voice_mode, not to TTS",
+        "if voice_mode" in chat and "_voice_answer(result.output or \"\")\n                    if voice_mode" in chat,
+    )
     check(
         "backend: voice mode rules are appended at every agent entry point",
         chat.count("_voice_system_prompt(") == 4,
     )
     check(
-        "backend: caption model is preloaded at startup",
-        "_get_partial_model" in main and "Speech caption model ready" in main,
+        "backend: caption model is preloaded in parallel at startup",
+        "_get_partial_model" in main
+        and "Speech caption model ready" in main
+        and "_speech_warmup_task" in main
+        and "asyncio.to_thread(_warm_up_speech)" in main,
     )
     check(
         "backend: spoken replies are capped when returned",

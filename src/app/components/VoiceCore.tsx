@@ -672,7 +672,8 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
   useEffect(() => {
     if (!captionAwaitingRef.current) return;
     const baseline = replyBaselineRef.current;
-    if (!baseline) return;
+    // Link the answer by message id, not by array length: an interrupted turn
+    // or a history reload must not shift which message is this turn's reply.
     const turn = chat.messages
       .filter((m) => m.role === "assistant" && m.id > baseline)
       .pop();
@@ -712,10 +713,14 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
     setVoiceRequest(t);
     setVoiceReply("");
     setThinking(true);
-    replyBaselineRef.current = chatRef.current.messages.length;
+    // Baseline is the id of the newest message before this turn, so the reply
+    // is the first assistant message with a greater id (0 in a fresh chat).
+    const msgs = chatRef.current.messages;
+    const lastBefore = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    replyBaselineRef.current = lastBefore ? lastBefore.id : 0;
     captionAwaitingRef.current = true;
     try {
-      await chatRef.current.send(t, undefined, "voice", true);
+      await chatRef.current.send(t, undefined, "voice", true, true);
     } catch (e: any) {
       const msg = e?.message || String(e);
       captionAwaitingRef.current = false;
@@ -810,8 +815,10 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
     setAttachments([]);
     if (fileInputRef.current) fileInputRef.current.value = "";
     const speak = mode === "voice";
-    if (atts.length > 0) await chat.sendWithAttachments(atts, "text", speak);
-    else await chat.send(undefined, undefined, "text", speak);
+    // A typed message in Voice Mode still gets the short spoken-style answer,
+    // even when TTS is muted; `speak` only controls whether audio is produced.
+    if (atts.length > 0) await chat.sendWithAttachments(atts, "text", speak, true);
+    else await chat.send(undefined, undefined, "text", speak, true);
   }, [chat, attachments, mode]);
 
   const showIde = useCallback(() => {

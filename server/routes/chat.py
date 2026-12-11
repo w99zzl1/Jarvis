@@ -29,19 +29,21 @@ log = logging.getLogger("server")
 # only when the reply will be turned into speech (Voice Mode).
 _VOICE_MODE_RULES = (
     "\n\n--- VOICE MODE ---\n"
-    "The user is speaking and your answer will be read aloud. Reply with at most "
-    "two short, natural sentences, and give the answer itself immediately. Do not "
-    "use lists, markdown, headings, code blocks or tables. Do not narrate tools, "
-    "searches or plans. If the request is ambiguous, answer the most useful "
+    "This is a spoken conversation and your answer will be read aloud. Reply with "
+    "one or two very short, natural sentences, and give the answer itself "
+    "immediately. Do not use lists, markdown, headings, code blocks or tables, and "
+    "do not narrate tools, searches or plans. If asked to find a file or a path, "
+    "name the file and its folder in plain words instead of dumping a long "
+    "technical report. If the request is ambiguous, answer the most useful "
     "interpretation instead of asking a question.\n"
     "---_END_VOICE_MODE---"
 )
 
 
-def _voice_system_prompt(system_prompt: str, synthesize_speech: bool) -> str:
+def _voice_system_prompt(system_prompt: str, voice_mode: bool) -> str:
     """Add the two-sentence spoken-answer contract for Voice Mode turns."""
     base = system_prompt or ""
-    if not synthesize_speech or "--- VOICE MODE ---" in base:
+    if not voice_mode or "--- VOICE MODE ---" in base:
         return base
     return base + _VOICE_MODE_RULES
 
@@ -51,19 +53,32 @@ def _voice_system_prompt(system_prompt: str, synthesize_speech: bool) -> str:
 # next character is not a capital letter or digit.
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?…])\s+(?=[A-ZА-ЯЁ0-9«\"(])")
 
+# A path or a filename extension means the reply is technical: cutting it by
+# sentence could remove a directory or a file name, so it is never clamped.
+_FILE_OR_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^ \n]+|\.(?:mp4|mp3|wav|exe|msi|txt|pdf|docx?|"
+    r"xlsx?|pptx?|png|jpe?g|gif|webp|zip|rar|7z|tar|gz|py|js|ts|tsx|json|md|"
+    r"html?|css|pyd|dll|iso|mkv|avi|mov|flac|ogg)\b)",
+    re.IGNORECASE,
+)
+
 
 def _voice_answer(text: str) -> str:
-    """Hard cap a spoken answer at two sentences (the prompt is not a guarantee).
+    """Hard cap a spoken answer at two sentences, but never cut a path.
 
-    Only prose is clamped: the model is told to avoid markdown in Voice Mode, so
-    flattening whitespace and keeping the first two sentences matches what the
-    user hears. History keeps the full agent output elsewhere.
+    The prompt is not a guarantee. Prose is clamped to the first two sentences;
+    if the reply contains a drive path or a filename extension it is returned
+    whole, because a sentence split there could truncate a file name or folder.
+    History keeps the full agent output either way.
     """
     clean = " ".join((text or "").split())
     if not clean:
         return ""
+    if _FILE_OR_PATH.search(clean):
+        return clean
     parts = _SENTENCE_BREAK.split(clean)
     return " ".join(parts[:2])
+
 
 
 # Silero is the only TTS engine. The model is loaded lazily and only when a
@@ -370,7 +385,8 @@ async def chat_stream(user_input: str, api_keys=None,
                           primary_spec=None,
                          conversation_id=None,
                          attachments=None,
-                         synthesize_speech: bool = False):
+                         synthesize_speech: bool = False,
+                         voice_mode: bool = False):
     """POST /chat/stream — streaming SSE endpoint for Main Jarvis (WITH EXPLICIT PROVIDERS)."""
     if primary_spec:
         from server.main import resolve_stream_models
@@ -458,7 +474,7 @@ async def chat_stream(user_input: str, api_keys=None,
                     api_keys=api_keys,
                     api_key=api_key,
                     system_prompt=_voice_system_prompt(
-                        system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+                        system_prompt or config_main.SYSTEM_PROMPT, voice_mode
                     ),
                     primary_model=primary_model,
                     primary_provider=primary_provider,
@@ -473,7 +489,7 @@ async def chat_stream(user_input: str, api_keys=None,
                 conv_store.save(cid, agent.log.events)
                 reply_text = (
                     _voice_answer(result.output or "")
-                    if synthesize_speech
+                    if voice_mode
                     else (result.output or "")
                 )
                 _tts_audio = _synthesize_tts(reply_text, synthesize_speech)
@@ -499,7 +515,7 @@ async def chat_stream(user_input: str, api_keys=None,
                     api_keys=api_keys,
                     api_key=api_key,
                     system_prompt=_voice_system_prompt(
-                        system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+                        system_prompt or config_main.SYSTEM_PROMPT, voice_mode
                     ),
                     primary_model=primary_model,
                     primary_provider=primary_provider,
@@ -514,7 +530,7 @@ async def chat_stream(user_input: str, api_keys=None,
                 conv_store.save(cid, agent.log.events)
                 reply_text = (
                     _voice_answer(result.output or "")
-                    if synthesize_speech
+                    if voice_mode
                     else (result.output or "")
                 )
                 _tts_audio = _synthesize_tts(reply_text, synthesize_speech)
@@ -568,7 +584,8 @@ def chat_route(user_input: str, api_keys=None,
                 config=None,
                 conversation_id=None,
                 attachments=None,
-                synthesize_speech: bool = False) -> dict:
+                synthesize_speech: bool = False,
+                voice_mode: bool = False) -> dict:
     """Handle /chat request (WITH EXPLICIT PROVIDERS)."""
     cid = conversation_id or str(uuid.uuid4())
     history = conv_store.load(cid)
@@ -619,7 +636,7 @@ def chat_route(user_input: str, api_keys=None,
         api_keys=api_keys,
         api_key=api_key,
         system_prompt=_voice_system_prompt(
-            system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+            system_prompt or config_main.SYSTEM_PROMPT, voice_mode
         ),
         primary_model=primary_model,
         primary_provider=primary_provider,
@@ -631,7 +648,7 @@ def chat_route(user_input: str, api_keys=None,
     conv_store.save(cid, agent.log.events)
     reply_text = (
         _voice_answer(result.output or "")
-        if synthesize_speech
+        if voice_mode
         else (result.output or "")
     )
 

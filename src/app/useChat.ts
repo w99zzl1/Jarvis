@@ -197,6 +197,22 @@ function pendingProgress(toolName: string): ToolProgress | undefined {
   return undefined;
 }
 
+type QueuedVoiceSend = {
+  text: string;
+  attachments: FileAttachment[];
+  synthesizeSpeech: boolean;
+  voiceMode: boolean;
+};
+
+type HandleSendFn = (
+  raw?: string,
+  attachmentsOverride?: FileAttachment[],
+  source?: "voice" | "text",
+  synthesizeSpeech?: boolean,
+  voiceMode?: boolean,
+  force?: boolean,
+) => Promise<void>;
+
 export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "code" = "main") {
   const store = useChatStore(agentType);
 
@@ -204,6 +220,11 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
   const abortRef = useRef<AbortController | null>(null);
   const liveIdRef = useRef<number | null>(null);
   const rateLimitIntervalRef = useRef<number | null>(null);
+  // A spoken phrase that arrived while a turn was still running. Exactly one is
+  // kept: the newest utterance wins, and the running turn's finally block
+  // starts it after clearing `loading` (no polling, no lost sends).
+  const queuedVoiceRef = useRef<QueuedVoiceSend | null>(null);
+  const handleSendRef = useRef<HandleSendFn | null>(null);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
 
@@ -301,23 +322,34 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       attachmentsOverride?: FileAttachment[],
       source: "voice" | "text" = "text",
       synthesizeSpeech: boolean = source === "voice",
+      voiceMode: boolean = source === "voice",
+      force = false,
     ) => {
       const text = (raw ?? input).trim();
       // Callers either pass already-uploaded attachments explicitly (they own
       // the upload) or rely on the hook's own attachment state.
       const sendAttachments = attachmentsOverride ?? attachments;
       if (!text && sendAttachments.length === 0) return;
-      if (store.loading) {
+      // Read the live store: a queued send is started from the previous turn's
+      // finally block, when this render's closure can be one turn behind.
+      const live = getChatState(agentType);
+      if (live.loading && !force) {
         // Spoken input must never be silently dropped just because the previous
-        // answer is still finishing (often its TTS playback). Interrupt that
-        // turn, silence it, and wait until the store has settled, then send.
+        // answer is still finishing (often its TTS playback). Remember the
+        // newest phrase, interrupt that turn and silence it; its finally block
+        // starts the queued send as soon as `loading` is cleared.
         if (source !== "voice") return;
+        queuedVoiceRef.current = {
+          text,
+          attachments: sendAttachments,
+          synthesizeSpeech,
+          voiceMode,
+        };
         abortRef.current?.abort();
+        abortRef.current = null;
         stopAudioPlayback();
-        stopAgent(store.conversationId).catch(() => {});
-        for (let i = 0; i < 120 && getChatState(agentType).loading; i += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
+        stopAgent(live.conversationId).catch(() => {});
+        return;
       }
 
       const startedAt = performance.now();
@@ -338,7 +370,7 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
 
       const controller = new AbortController();
       abortRef.current = controller;
-      liveIdRef.current = store.messages.length + 1;
+      liveIdRef.current = live.messages.length + 1;
       const liveId = liveIdRef.current;
 
       setLoading(agentType, true);
@@ -400,7 +432,7 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       };
 
       try {
-        const primary = store.config.selected_primary ?? undefined;
+        const primary = live.config.selected_primary ?? undefined;
 
         const onEvent = (ev: StreamEvent) => {
           const raw = ev as any;
@@ -542,11 +574,12 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
         const finalEvent = await send(
           text,
           primary,
-          store.config.api_keys,
+          live.config.api_keys,
           onEvent,
           {
-            conversation_id: store.conversationId || undefined,
+            conversation_id: live.conversationId || undefined,
             synthesize_speech: synthesizeSpeech,
+            voice_mode: voiceMode,
             attachments: sendAttachments.length > 0 ? [...sendAttachments] : undefined,
           },
           controller.signal,
@@ -587,16 +620,41 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
           rateLimitIntervalRef.current = null;
         }
         if (abortRef.current === controller) abortRef.current = null;
+        let endedOwnTurn = false;
         if (liveIdRef.current === liveId) {
           liveIdRef.current = null;
           setLoading(agentType, false);
           setIsExecuting(agentType, false);
+          endedOwnTurn = true;
         }
         refreshHistory();
+        // A spoken phrase that arrived mid-turn aborted this one and queued
+        // itself. Start it only after `loading` is cleared; `force` skips the
+        // loading guard because that flag was just reset here.
+        if (endedOwnTurn) {
+          const queued = queuedVoiceRef.current;
+          if (queued) {
+            queuedVoiceRef.current = null;
+            handleSendRef.current?.(
+              queued.text,
+              queued.attachments,
+              "voice",
+              queued.synthesizeSpeech,
+              queued.voiceMode,
+              true,
+            );
+          }
+        }
       }
     },
-    [input, attachments, store.loading, store.config, store.conversationId, store.messages, agentType, onSpeaking, refreshHistory],
+    [input, attachments, agentType, onSpeaking, refreshHistory],
   );
+
+  // Keep the latest send function reachable from the previous turn's finally
+  // block, which may run with a closure from an older render.
+  useEffect(() => {
+    handleSendRef.current = handleSend;
+  }, [handleSend]);
 
   /** Send the current input, optionally with an explicit attachment list. */
   const send = useCallback(
@@ -605,7 +663,8 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       attachmentsOverride?: FileAttachment[],
       source: "voice" | "text" = "text",
       synthesizeSpeech: boolean = source === "voice",
-    ) => handleSend(raw, attachmentsOverride, source, synthesizeSpeech),
+      voiceMode: boolean = source === "voice",
+    ) => handleSend(raw, attachmentsOverride, source, synthesizeSpeech, voiceMode),
     [handleSend],
   );
 
@@ -615,7 +674,8 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       files: FileAttachment[],
       source: "voice" | "text" = "text",
       synthesizeSpeech: boolean = source === "voice",
-    ) => handleSend(undefined, files, source, synthesizeSpeech),
+      voiceMode: boolean = source === "voice",
+    ) => handleSend(undefined, files, source, synthesizeSpeech, voiceMode),
     [handleSend],
   );
 

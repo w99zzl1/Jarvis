@@ -35,19 +35,23 @@ log = logging.getLogger("server")
 
 app = FastAPI(title="Jarvis Agent API")
 
-# Strong reference to the startup warm-up task (see startup_event).
+# Strong references to the startup warm-up tasks (see startup_event).
 _warmup_task: "asyncio.Task | None" = None
+_speech_warmup_task: "asyncio.Task | None" = None
 
 @app.on_event("startup")
 async def startup_event():
     # Bind the socket immediately. Model discovery and the whole-system file
     # index can take many seconds (network + a full disk walk); doing them here
     # made the UI hit ERR_CONNECTION_REFUSED on every launch because the port
-    # was not accepting yet. They now warm up in a worker thread.
-    global _warmup_task
-    # Hold a strong reference: the event loop only keeps weak references to
-    # tasks, so without this the warm-up could be collected mid-run.
+    # was not accepting yet. They now warm up in worker threads.
+    global _warmup_task, _speech_warmup_task
+    # Hold strong references: the event loop only keeps weak references to
+    # tasks, so without these the warm-ups could be collected mid-run.
     _warmup_task = asyncio.create_task(asyncio.to_thread(_warm_up_backend))
+    # Captions are needed on the very first spoken word, independently of how
+    # long provider/model discovery takes, so load that model in parallel.
+    _speech_warmup_task = asyncio.create_task(asyncio.to_thread(_warm_up_speech))
 
 
 def _warm_up_backend() -> None:
@@ -66,9 +70,9 @@ def _warm_up_backend() -> None:
     except Exception as e:
         log.warning(f"[SERVER] File index startup error: {e}")
 
-    # Load the tiny caption model now. It used to load lazily on the first
-    # spoken word, which cost ~10 s and left the first utterance without live
-    # captions. This runs in the warm-up worker thread, so startup is unaffected.
+
+def _warm_up_speech() -> None:
+    """Load the tiny caption model; it is what makes live subtitles instant."""
     try:
         from server.routes.stt import _get_partial_model
         if _get_partial_model() is not None:
@@ -465,6 +469,10 @@ class ChatRequest(BaseModel):
     # Explicit UI signal: speak the main-agent reply in voice mode. The backend
     # never infers this from message text or from the agent type.
     synthesize_speech: bool = False
+    # Voice Mode is a separate contract from TTS: it keeps replies short even
+    # when audio is muted in settings, while "speak this message" in text chat
+    # can still produce a full-length answer read aloud.
+    voice_mode: bool = False
 
     # ---- Spec-�?�'�?�?��'�?�?�� (���?��?�?��'��' #1) ----
     primary_spec: Optional[ModelSpec] = None
@@ -691,6 +699,7 @@ async def chat(req: ChatRequest):
             req.conversation_id,
             req.attachments,
             req.synthesize_speech,
+            req.voice_mode,
         )
     return result
 
@@ -721,6 +730,7 @@ async def chat_stream_endpoint(req: ChatRequest):
         conversation_id=req.conversation_id,
         attachments=req.attachments,
         synthesize_speech=req.synthesize_speech,
+        voice_mode=req.voice_mode,
     )
 
 

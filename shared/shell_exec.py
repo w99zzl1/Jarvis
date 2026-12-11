@@ -106,7 +106,13 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $Error.Clear()
 $__jarvis_rc = 0
 try {
-    & __JARVIS_USER_SCRIPT__ 2>&1 | ForEach-Object { Write-Output ($_ | Out-String -Width 4096) }
+    # Format the whole stream once. Formatting each object separately made the
+    # formatter restart its table for every item, so `dir` printed the "Каталог:"
+    # heading and the column titles once per file - 22.5 KB and 115 headers for a
+    # plain `dir D:\ -Directory`, with the one relevant row buried in the noise.
+    # -Stream keeps the text flowing line by line (a killed or timed-out command
+    # still has what it already printed) instead of one giant string at the end.
+    & __JARVIS_USER_SCRIPT__ 2>&1 | Out-String -Width 4096 -Stream
     if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__jarvis_rc = $LASTEXITCODE }
     # A native program writing to stderr becomes a NativeCommandError record;
     # that is output, not a failure (a warning must not fail the command). A

@@ -56,6 +56,9 @@ jobs:
       - name: Security contract (token and CORS)
         run: python tests/test_security.py
 
+      - name: Shell output contract (one table, no lost entries)
+        run: python tests/test_shell_output.py
+
       - name: Speech settings contract (STT/autostart)
         run: python tests/test_stt_settings.py
 

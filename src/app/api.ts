@@ -630,12 +630,44 @@ export async function transcribeAudio(file: File): Promise<{ text: string }> {
   return res.json();
 }
 
+// The assistant may start speaking (TTS) while the user begins a new utterance.
+// Keeping a handle on the current element lets Voice Mode stop playback at once
+// instead of talking over the user.
+let activePlayback: { audio: HTMLAudioElement; finish: () => void } | null = null;
+
+export function stopAudioPlayback(): void {
+  const active = activePlayback;
+  if (!active) return;
+  activePlayback = null;
+  try {
+    active.audio.pause();
+    active.audio.currentTime = 0;
+  } catch {
+    // Element may already be detached; resolving is what unblocks the caller.
+  }
+  active.finish();
+}
+
 export function playAudioFromBase64(base64: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const audio = new Audio(`data:audio/wav;base64,${base64}`);
-    audio.onended = () => resolve();
-    audio.onerror = (e) => reject(e);
-    audio.play().catch(reject);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (activePlayback?.audio === audio) activePlayback = null;
+      resolve();
+    };
+    const fail = (reason: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (activePlayback?.audio === audio) activePlayback = null;
+      reject(reason);
+    };
+    activePlayback = { audio, finish };
+    audio.onended = finish;
+    audio.onerror = (e) => fail(e);
+    audio.play().catch(fail);
   });
 }
 

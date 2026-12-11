@@ -24,6 +24,28 @@ import config.main as config_main
 
 log = logging.getLogger("server")
 
+# Spoken replies are read aloud, so they must be short enough to listen to.
+# This is appended to whatever system prompt the turn already uses; it applies
+# only when the reply will be turned into speech (Voice Mode).
+_VOICE_MODE_RULES = (
+    "\n\n--- VOICE MODE ---\n"
+    "The user is speaking and your answer will be read aloud. Reply with at most "
+    "two short, natural sentences, and give the answer itself immediately. Do not "
+    "use lists, markdown, headings, code blocks or tables. Do not narrate tools, "
+    "searches or plans. If the request is ambiguous, answer the most useful "
+    "interpretation instead of asking a question.\n"
+    "---_END_VOICE_MODE---"
+)
+
+
+def _voice_system_prompt(system_prompt: str, synthesize_speech: bool) -> str:
+    """Add the two-sentence spoken-answer contract for Voice Mode turns."""
+    base = system_prompt or ""
+    if not synthesize_speech or "--- VOICE MODE ---" in base:
+        return base
+    return base + _VOICE_MODE_RULES
+
+
 # Silero is the only TTS engine. The model is loaded lazily and only when a
 # request explicitly asks for spoken output (main-agent voice mode).
 _tts_model = None
@@ -415,7 +437,9 @@ async def chat_stream(user_input: str, api_keys=None,
                 agent, execution_manager = create_agent_with_planning(
                     api_keys=api_keys,
                     api_key=api_key,
-                    system_prompt=system_prompt or config_main.SYSTEM_PROMPT,
+                    system_prompt=_voice_system_prompt(
+                        system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+                    ),
                     primary_model=primary_model,
                     primary_provider=primary_provider,
                     vision_model=vision_model,
@@ -449,7 +473,9 @@ async def chat_stream(user_input: str, api_keys=None,
                 agent = create_agent(
                     api_keys=api_keys,
                     api_key=api_key,
-                    system_prompt=system_prompt or config_main.SYSTEM_PROMPT,
+                    system_prompt=_voice_system_prompt(
+                        system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+                    ),
                     primary_model=primary_model,
                     primary_provider=primary_provider,
                     vision_model=vision_model,
@@ -562,7 +588,9 @@ def chat_route(user_input: str, api_keys=None,
     agent = create_agent(
         api_keys=api_keys,
         api_key=api_key,
-        system_prompt=system_prompt or config_main.SYSTEM_PROMPT,
+        system_prompt=_voice_system_prompt(
+            system_prompt or config_main.SYSTEM_PROMPT, synthesize_speech
+        ),
         primary_model=primary_model,
         primary_provider=primary_provider,
         vision_model=vision_model,

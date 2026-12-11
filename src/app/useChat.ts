@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   playAudioFromBase64,
+  stopAudioPlayback,
   sendCodeChatStreaming,
   sendMainChatStreaming,
   setConfig,
@@ -306,7 +307,18 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       // the upload) or rely on the hook's own attachment state.
       const sendAttachments = attachmentsOverride ?? attachments;
       if (!text && sendAttachments.length === 0) return;
-      if (store.loading) return;
+      if (store.loading) {
+        // Spoken input must never be silently dropped just because the previous
+        // answer is still finishing (often its TTS playback). Interrupt that
+        // turn, silence it, and wait until the store has settled, then send.
+        if (source !== "voice") return;
+        abortRef.current?.abort();
+        stopAudioPlayback();
+        stopAgent(store.conversationId).catch(() => {});
+        for (let i = 0; i < 120 && getChatState(agentType).loading; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
 
       const startedAt = performance.now();
       const toolStartTimes = new Map<number, number>();
@@ -612,6 +624,9 @@ export function useChat(onSpeaking?: (v: boolean) => void, agentType: "main" | "
       abortRef.current.abort();
       abortRef.current = null;
     }
+    // Silencing playback must also release the awaited TTS promise, otherwise
+    // the finished turn would stay "loading" for the duration of the audio.
+    stopAudioPlayback();
     if (rateLimitIntervalRef.current) {
       clearInterval(rateLimitIntervalRef.current);
       rateLimitIntervalRef.current = null;

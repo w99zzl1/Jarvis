@@ -62,6 +62,9 @@ jobs:
       - name: Speech settings contract (STT/autostart)
         run: python tests/test_stt_settings.py
 
+      - name: Voice Mode contract (captions, short answers, no dropped sends)
+        run: python tests/test_voice_mode.py
+
       - name: Import the backend
         run: python -c "import server.main; print('server import OK')"
 

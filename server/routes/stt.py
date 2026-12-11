@@ -59,7 +59,12 @@ _BYTES_PER_SAMPLE = 2
 def _get_stt_config():
     global _cached_stt_config
     if _cached_stt_config is None:
-        _cached_stt_config = get_stt_config()
+        # A broken/absent settings file must not kill a streaming session: the
+        # loader can legitimately return None, and every caller here expects a
+        # dict (``.get``). Normalise to an empty config and fall back to the
+        # defaults baked into this module.
+        cfg = get_stt_config()
+        _cached_stt_config = cfg if isinstance(cfg, dict) else {}
     return _cached_stt_config
 
 
@@ -347,27 +352,10 @@ class StreamingSession:
                         # index so silence is measured in the audio itself.
                         self.last_speech_sample = tail_start + speech[-1]["end"]
 
-                    # Interim captions: newest recognised words of the tail.
-                    model = _get_partial_model()
-                    if model is not None and speech:
-                        end = min(
-                            len(tail), speech[-1]["end"] + int(0.2 * _SAMPLE_RATE)
-                        )
-                        start = max(0, end - int(_PARTIAL_WINDOW_S * _SAMPLE_RATE))
-                        text = await asyncio.to_thread(
-                            _transcribe_window, tail[start:end], model
-                        )
-                        delta = _new_words(self.last_window, text)
-                        self.last_window = text
-                        if delta:
-                            self.emitted = (self.emitted + " " + delta).strip()
-                            await send({
-                                "type": "partial",
-                                "delta": delta,
-                                "text": self.emitted,
-                            })
-
-                    # Endpointing is entirely server-side; the client only renders.
+                    # Endpointing is entirely server-side; the client only
+                    # renders. Decide it *before* running the interim model so
+                    # "user finished" is acted on immediately instead of waiting
+                    # for one more (unneeded) caption pass.
                     trailing = 0.0
                     if self.last_speech_sample is not None:
                         trailing = max(
@@ -389,6 +377,29 @@ class StreamingSession:
                     ):
                         log.info("[STT] %s: endpoint detected", self.session_id)
                         break
+
+                    # Interim captions: newest recognised words of the tail.
+                    # Loading the tiny model can take seconds on first use, so
+                    # keep it off the event loop (the caption text itself was
+                    # already computed in a worker thread).
+                    model = await asyncio.to_thread(_get_partial_model)
+                    if model is not None and speech:
+                        end = min(
+                            len(tail), speech[-1]["end"] + int(0.2 * _SAMPLE_RATE)
+                        )
+                        start = max(0, end - int(_PARTIAL_WINDOW_S * _SAMPLE_RATE))
+                        text = await asyncio.to_thread(
+                            _transcribe_window, tail[start:end], model
+                        )
+                        delta = _new_words(self.last_window, text)
+                        self.last_window = text
+                        if delta:
+                            self.emitted = (self.emitted + " " + delta).strip()
+                            await send({
+                                "type": "partial",
+                                "delta": delta,
+                                "text": self.emitted,
+                            })
 
             final = await asyncio.to_thread(self._transcribe_final)
             await send({"type": "final", "text": final})

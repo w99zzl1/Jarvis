@@ -66,6 +66,16 @@ def _warm_up_backend() -> None:
     except Exception as e:
         log.warning(f"[SERVER] File index startup error: {e}")
 
+    # Load the tiny caption model now. It used to load lazily on the first
+    # spoken word, which cost ~10 s and left the first utterance without live
+    # captions. This runs in the warm-up worker thread, so startup is unaffected.
+    try:
+        from server.routes.stt import _get_partial_model
+        if _get_partial_model() is not None:
+            log.info("[SERVER] Speech caption model ready")
+    except Exception as e:
+        log.warning(f"[SERVER] Speech caption model warm-up error: {e}")
+
 class FetchModelsRequest(BaseModel):
     api_keys: Optional[Any] = None
 

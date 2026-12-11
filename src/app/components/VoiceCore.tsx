@@ -12,7 +12,7 @@ import {
   type FileAttachment,
   type Message,
 } from "../useChat";
-import { uploadFiles, type BackendStatus } from "../api";
+import { uploadFiles, stopAudioPlayback, type BackendStatus } from "../api";
 import { startAudioCapture, stopAudioCapture } from "../audioCapture";
 import { PROVIDER_LABELS, type ProviderId } from "../models";
 
@@ -222,6 +222,89 @@ const VOICE_CORE_CSS = `
   width: 14px;
   height: 14px;
 }
+
+/* Live caption / short answer that floats just above the voice controls.
+   While recording it shows the recognised words; once the utterance is sent
+   the same line shows the request, then swaps to the model's short answer. */
+#voiceCaption {
+  position: relative;
+  margin: 0 auto 12px;
+  max-width: 680px;
+  padding: 4px 16px 6px;
+  text-align: center;
+  pointer-events: none;
+  animation: voiceCaptionIn 0.35s ease both;
+}
+#voiceCaption::before {
+  content: "";
+  position: absolute;
+  inset: -18px -40px -6px;
+  background: radial-gradient(ellipse at center, rgba(16, 185, 129, 0.16), transparent 72%);
+  filter: blur(8px);
+  z-index: -1;
+}
+.voice-caption-label {
+  display: block;
+  margin-bottom: 4px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.34em;
+  text-transform: uppercase;
+  color: rgba(52, 211, 153, 0.78);
+}
+.voice-caption-text {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+  color: #e2e8f0;
+  text-shadow: 0 1px 14px rgba(0, 0, 0, 0.75);
+  overflow-wrap: anywhere;
+}
+.voice-caption-text.is-request {
+  color: #cbd5e1;
+}
+.voice-caption-text.is-answer {
+  font-size: 16px;
+  color: #f0fdf4;
+}
+.voice-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.8);
+  animation: voiceCaret 1.05s steps(2, start) infinite;
+}
+.voice-thinking {
+  display: inline-flex;
+  margin-top: 4px;
+  gap: 3px;
+}
+.voice-thinking i {
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.85);
+  animation: voiceThinking 1.2s ease-in-out infinite;
+}
+.voice-thinking i:nth-child(2) { animation-delay: 0.16s; }
+.voice-thinking i:nth-child(3) { animation-delay: 0.32s; }
+@keyframes voiceCaptionIn {
+  from { opacity: 0; transform: translateY(9px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes voiceCaret {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+@keyframes voiceThinking {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
 `;
 
 // ============================================================
@@ -248,6 +331,17 @@ function fmtMs(ms?: number) {
 
 function isImage(mime?: string) {
   return !!mime && mime.startsWith("image/");
+}
+
+/** Flatten a model reply into the plain text Voice Mode shows over the core. */
+function speechText(text: string): string {
+  return cleanText(text)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/[*_`~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 type TimelineItem =
@@ -516,6 +610,9 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
   const [modelOpen, setModelOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcript, setTranscript] = useState("");
+  const [voiceRequest, setVoiceRequest] = useState("");
+  const [voiceReply, setVoiceReply] = useState("");
+  const [thinking, setThinking] = useState(false);
   const [micAnalyser, setMicAnalyser] = useState<AnalyserNode | null>(null);
   const [voiceError, setVoiceError] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -537,6 +634,12 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
 
   const recordingRef = useRef(false);
   const voiceFinalizedRef = useRef(false);
+  // Message id watermark for the current spoken turn. Anything the assistant
+  // produces above it is this turn's answer (used by the caption overlay).
+  const replyBaselineRef = useRef(0);
+  // True from "spoken request sent" until its answer is shown. Stops unrelated
+  // history loads or later turns from hijacking the caption.
+  const captionAwaitingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -565,6 +668,31 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   }, []);
 
+  // ---- voice caption: live words → request → short answer -----------------
+  useEffect(() => {
+    if (!captionAwaitingRef.current) return;
+    const baseline = replyBaselineRef.current;
+    if (!baseline) return;
+    const turn = chat.messages
+      .filter((m) => m.role === "assistant" && m.id > baseline)
+      .pop();
+    if (!turn) return;
+    if (turn.text.trim()) {
+      const plain = speechText(turn.text);
+      if (!plain) return;
+      captionAwaitingRef.current = false;
+      setVoiceReply(plain);
+      setThinking(false);
+      return;
+    }
+    // The turn exists but has no answer and is no longer running: it was
+    // stopped or failed. Leave the request visible, just stop the pulse.
+    if (!chat.loading) {
+      captionAwaitingRef.current = false;
+      setThinking(false);
+    }
+  }, [chat.messages, chat.loading]);
+
   // ---- voice: capture, backend-owned captions + endpointing ---------------
   /** Handle the one authoritative final transcript for the current utterance. */
   const handleFinalText = useCallback(async (text: string) => {
@@ -581,10 +709,17 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
     }
     setVoiceError("");
     setTranscript(t);
+    setVoiceRequest(t);
+    setVoiceReply("");
+    setThinking(true);
+    replyBaselineRef.current = chatRef.current.messages.length;
+    captionAwaitingRef.current = true;
     try {
       await chatRef.current.send(t, undefined, "voice", true);
     } catch (e: any) {
       const msg = e?.message || String(e);
+      captionAwaitingRef.current = false;
+      setThinking(false);
       setVoiceError(msg);
       console.error("[VoiceCore] voice send failed:", e);
     }
@@ -595,6 +730,13 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
     try {
       setVoiceError("");
       setTranscript("");
+      setVoiceRequest("");
+      setVoiceReply("");
+      setThinking(false);
+      replyBaselineRef.current = 0;
+      captionAwaitingRef.current = false;
+      // Taking the floor: the previous answer must not talk over the user.
+      stopAudioPlayback();
       voiceFinalizedRef.current = false;
       await startAudioCapture({
         onPartial: (_delta, text) => setTranscript(text),
@@ -1196,6 +1338,36 @@ export default function VoiceCore({ isSpeaking, setIsSpeaking, backend }: VoiceC
             id="voiceModeBottomControls"
             className="smooth-transition absolute inset-x-0 bottom-0 z-[25] p-3 transition-all duration-500"
           >
+              {(recording || voiceRequest || voiceReply) && (
+                <div id="voiceCaption">
+                  {recording ? (
+                    <>
+                      <span className="voice-caption-label">Слушаю</span>
+                      <p className="voice-caption-text">
+                        {transcript || "Говорите…"}
+                        <span className="voice-caret" aria-hidden="true" />
+                      </p>
+                    </>
+                  ) : voiceReply ? (
+                    <>
+                      <span className="voice-caption-label">Jarvis</span>
+                      <p className="voice-caption-text is-answer">{voiceReply}</p>
+                    </>
+                  ) : (
+                    <>
+                      <span className="voice-caption-label">Вы</span>
+                      <p className="voice-caption-text is-request">{voiceRequest}</p>
+                      {thinking && (
+                        <span className="voice-thinking" aria-label="Готовит ответ">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               <div className="voice-actions-grid">
                 <button
                   type="button"

@@ -46,6 +46,26 @@ def _voice_system_prompt(system_prompt: str, synthesize_speech: bool) -> str:
     return base + _VOICE_MODE_RULES
 
 
+# Split after real sentence punctuation followed by a new sentence. Decimal
+# points, version numbers and abbreviations ("т. е.") stay intact because the
+# next character is not a capital letter or digit.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?…])\s+(?=[A-ZА-ЯЁ0-9«\"(])")
+
+
+def _voice_answer(text: str) -> str:
+    """Hard cap a spoken answer at two sentences (the prompt is not a guarantee).
+
+    Only prose is clamped: the model is told to avoid markdown in Voice Mode, so
+    flattening whitespace and keeping the first two sentences matches what the
+    user hears. History keeps the full agent output elsewhere.
+    """
+    clean = " ".join((text or "").split())
+    if not clean:
+        return ""
+    parts = _SENTENCE_BREAK.split(clean)
+    return " ".join(parts[:2])
+
+
 # Silero is the only TTS engine. The model is loaded lazily and only when a
 # request explicitly asks for spoken output (main-agent voice mode).
 _tts_model = None
@@ -451,11 +471,16 @@ async def chat_stream(user_input: str, api_keys=None,
                 agent.set_cancel_token(cancel_token)
                 result: AgentResult = agent.run(user_content)
                 conv_store.save(cid, agent.log.events)
-                _tts_audio = _synthesize_tts(result.output or "", synthesize_speech)
-                log.info(f"[CHAT] final audio={'present' if _tts_audio else 'silent'} for reply len={len(result.output or '')}")
+                reply_text = (
+                    _voice_answer(result.output or "")
+                    if synthesize_speech
+                    else (result.output or "")
+                )
+                _tts_audio = _synthesize_tts(reply_text, synthesize_speech)
+                log.info(f"[CHAT] final audio={'present' if _tts_audio else 'silent'} for reply len={len(reply_text)}")
                 bus.push({
                     "type": "final",
-                    "reply": result.output,
+                    "reply": reply_text,
                     "audio": _tts_audio,
                     "success": result.success,
                     "state": result.state,
@@ -487,11 +512,16 @@ async def chat_stream(user_input: str, api_keys=None,
                 agent.load_history(history)
                 result: AgentResult = agent.run(user_content)
                 conv_store.save(cid, agent.log.events)
-                _tts_audio = _synthesize_tts(result.output or "", synthesize_speech)
-                log.info(f"[CHAT] final audio={'present' if _tts_audio else 'silent'} for reply len={len(result.output or '')}")
+                reply_text = (
+                    _voice_answer(result.output or "")
+                    if synthesize_speech
+                    else (result.output or "")
+                )
+                _tts_audio = _synthesize_tts(reply_text, synthesize_speech)
+                log.info(f"[CHAT] final audio={'present' if _tts_audio else 'silent'} for reply len={len(reply_text)}")
                 bus.push({
                     "type": "final",
-                    "reply": result.output,
+                    "reply": reply_text,
                     "audio": _tts_audio,
                     "success": result.success,
                     "state": result.state,
@@ -599,12 +629,17 @@ def chat_route(user_input: str, api_keys=None,
 
     result: AgentResult = agent.run(user_content)
     conv_store.save(cid, agent.log.events)
+    reply_text = (
+        _voice_answer(result.output or "")
+        if synthesize_speech
+        else (result.output or "")
+    )
 
     return {
         "success": result.success,
-        "output": result.output,
-        "reply": result.output,
-        "audio": _synthesize_tts(result.output or "", synthesize_speech),
+        "output": reply_text,
+        "reply": reply_text,
+        "audio": _synthesize_tts(reply_text, synthesize_speech),
         "tool_calls": None,
         "state": result.state,
         "trace_id": result.trace_id,

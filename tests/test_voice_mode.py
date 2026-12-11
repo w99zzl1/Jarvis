@@ -54,6 +54,24 @@ def test_voice_prompt_contract():
         _voice_system_prompt(spoken, True).count("--- VOICE MODE ---") == 1,
     )
 
+    from server.routes.chat import _voice_answer
+
+    check(
+        "voice answer: a longer reply is cut to two sentences",
+        _voice_answer("Первое. Второе. Третье.") == "Первое. Второе.",
+    )
+    check(
+        "voice answer: a two-sentence reply is untouched",
+        _voice_answer("Готово. Файл на месте.") == "Готово. Файл на месте.",
+    )
+    check(
+        "voice answer: dots inside paths are not sentence breaks",
+        _voice_answer(r"Файл лежит в C:\Users\Samsonov\a.txt на диске.")
+        == r"Файл лежит в C:\Users\Samsonov\a.txt на диске.",
+    )
+    check("voice answer: whitespace is flattened", _voice_answer("Строка\n\nвторая.") == "Строка вторая.")
+    check("voice answer: empty stays empty", _voice_answer("") == "")
+
 
 def test_stt_config_guard():
     import server.routes.stt as stt
@@ -104,6 +122,10 @@ def test_source_contract():
     check(
         "backend: caption model is preloaded at startup",
         "_get_partial_model" in main and "Speech caption model ready" in main,
+    )
+    check(
+        "backend: spoken replies are capped when returned",
+        chat.count("_voice_answer(") == 4,
     )
 
 
